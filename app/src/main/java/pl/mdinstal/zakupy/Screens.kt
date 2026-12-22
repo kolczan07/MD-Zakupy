@@ -220,6 +220,7 @@ private fun ProductRow(state: AppState, p: Product) = Panel {
 @Composable
 fun CartScreen(state: AppState, onShop: () -> Unit) {
     var clear by remember { mutableStateOf(false) }
+    val both = state.user != null && state.autoSync
     var own by remember { mutableStateOf(false) }
     var pdf by remember { mutableStateOf(false) }
     var send by remember { mutableStateOf(false) }
@@ -238,6 +239,7 @@ fun CartScreen(state: AppState, onShop: () -> Unit) {
             else IconButton({ state.refreshPrices() }) { Icon(Icons.Default.Refresh, "Odśwież ceny") }
             IconButton({ clear = true }) { Icon(Icons.Default.Delete, "Wyczyść koszyk") }
         }
+        SyncStatus(state)
         LazyColumn(
             Modifier.weight(1f).padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -283,13 +285,39 @@ fun CartScreen(state: AppState, onShop: () -> Unit) {
     if (clear) AlertDialog(
         onDismissRequest = { clear = false },
         title = { Text("Wyczyścić koszyk?") },
-        text = { Text("Usunie wszystkie pozycje (${state.cart.size}).") },
-        confirmButton = { TextButton({ state.clearCart(); clear = false }) { Text("Wyczyść") } },
-        dismissButton = { TextButton({ clear = false }) { Text("Anuluj") } },
+        text = { Text("Usunie wszystkie pozycje (${state.cart.size}) z telefonu." + if (both) " Możesz też usunąć te same produkty z koszyka w sklepie. Inne, które tam leżą, zostaną." else "") },
+        confirmButton = {
+            Column(horizontalAlignment = Alignment.End) {
+                TextButton({ state.clearCart(false); clear = false }) { Text(if (both) "Tylko w telefonie" else "Wyczyść") }
+                if (both) TextButton({ state.clearCart(true); clear = false }) { Text("W telefonie i w sklepie") }
+                TextButton({ clear = false }) { Text("Anuluj") }
+            }
+        },
     )
     if (own) OwnDialog({ own = false }) { n, v, q -> state.addOwn(n, v, q) }
     if (pdf) PdfSheetDialog(state) { pdf = false }
     if (send) SendDialog(state) { send = false }
+}
+
+/** Jedna linijka o tym, czy koszyk na stronie jest taki sam jak w telefonie. */
+@Composable
+private fun SyncStatus(state: AppState) {
+    val error = state.syncError
+    val (text, bad) = when {
+        !state.autoSync -> "Automatyczne wysyłanie do sklepu jest wyłączone" to false
+        state.user == null -> "Zaloguj się w Ustawieniach, żeby koszyk trafiał na stronę" to true
+        state.syncing -> "Wysyłam do koszyka w sklepie…" to false
+        error != null -> error to true
+        state.waiting -> "Czeka na wysłanie do sklepu" to false
+        else -> return
+    }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+            color = if (bad) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (state.autoSync && state.user != null && !state.syncing && state.waiting) TextButton({ state.syncSoon(0) }) { Text("Ponów") }
+    }
 }
 
 /** Wysyłka koszyka na konto w sklepie: najpierw pokazuje, co już tam jest, potem dopiero dodaje. */
@@ -329,7 +357,7 @@ private fun SendDialog(state: AppState, onClose: () -> Unit) {
                         else {
                             Text("W koszyku sklepu już jest:", style = MaterialTheme.typography.titleSmall)
                             lines.forEach { Text("${it.qty} × ${it.name}", style = MaterialTheme.typography.bodyMedium) }
-                            Text("Nic z tego nie usunę. Te same produkty dopełnię do ilości z telefonu.")
+                            Text("Produkty z telefonu ustawię na ilość z telefonu. Pozostałych nie ruszę.")
                         }
                     }
                 }
@@ -344,7 +372,7 @@ private fun SendDialog(state: AppState, onClose: () -> Unit) {
                 sending = true
                 state.sendCart { r ->
                     sending = false
-                    r.onSuccess { result = it }.onFailure { error = state.describe(it) + " Część produktów mogła już trafić do koszyka. Ponowne wysłanie ich nie zdubluje." }
+                    r.onSuccess { result = it }.onFailure { error = state.describe(it) + " Część produktów mogła już trafić do koszyka. Ponowne wysłanie niczego nie zdubluje." }
                 }
             }, enabled = lines != null && !sending) { Text("Wyślij") }
         },
@@ -482,6 +510,18 @@ fun SettingsScreen(state: AppState) = Column(
                 state.login(login.trim(), pass) { busy = false; error = it }
             }, enabled = !busy && login.isNotBlank() && pass.isNotEmpty()) { Text(if (busy) "Loguję…" else "Zaloguj") }
             Text("Hasło zostaje zaszyfrowane w tym telefonie i trafia tylko do sklepu.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+    Panel {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Koszyk także na stronie", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Dodanie, zmiana ilości i usunięcie od razu trafia do koszyka w sklepie. Wyłącz, gdy robisz samą wycenę.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(state.autoSync, { state.changeAutoSync(it) })
         }
     }
     Panel {

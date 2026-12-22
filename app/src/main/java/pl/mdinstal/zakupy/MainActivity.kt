@@ -23,7 +23,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -60,7 +62,23 @@ class AppState(ctx: Context, private val scope: CoroutineScope) {
     var refreshing by mutableStateOf(false)
         private set
 
+    var autoSync by mutableStateOf(store.autoSync)
+        private set
+    var syncing by mutableStateOf(false)
+        private set
+    var syncError by mutableStateOf<String?>(null)
+        private set
+    /** Są zmiany, które nie dotarły jeszcze do sklepu. */
+    var waiting by mutableStateOf(false)
+        private set
+    private val pending = LinkedHashMap<String, Wanted>().apply { store.loadPending().forEach { put(it.key, it) } }
+    private var syncJob: Job? = null
+
     private var job: Job? = null
+
+    init {
+        syncSoon(0)
+    }
 
     fun search() {
         val q = query.trim()
@@ -133,6 +151,7 @@ class AppState(ctx: Context, private val scope: CoroutineScope) {
                 store.saveCredentials(user, pass)
                 this@AppState.user = user
                 home()
+                syncSoon(0)
             }
             onDone(r.exceptionOrNull()?.let { if (it is Shop.LoginFailed) "Zły login albo hasło." else describe(it) })
         }
@@ -155,16 +174,34 @@ class AppState(ctx: Context, private val scope: CoroutineScope) {
     fun setQty(p: Product, n: Int) {
         val net = p.net ?: return
         if (cart.any { it.key == p.path }) setQty(p.path, n)
-        else if (n > 0) putCart(cart + Item(p.path, p.name, p.code, p.image, net, n, id = p.id))
+        else if (n > 0) {
+            val item = Item(p.path, p.name, p.code, p.image, net, n, id = p.id)
+            putCart(cart + item)
+            mark(listOf(item))
+        }
     }
 
-    fun setQty(key: String, n: Int) =
+    fun setQty(key: String, n: Int) {
+        val old = cart.filter { it.key == key }
         putCart(if (n <= 0) cart.filter { it.key != key } else cart.map { if (it.key == key) it.copy(qty = n.coerceAtMost(9999)) else it })
+        mark(old)
+    }
 
     fun addOwn(name: String, net: Long, qty: Int) =
         putCart(cart + Item("own:" + System.currentTimeMillis(), name, "", null, net, qty, own = true))
 
-    fun clearCart() = putCart(emptyList())
+    /** [inShop]: usuń te same produkty także z koszyka w sklepie. */
+    fun clearCart(inShop: Boolean) {
+        val old = cart
+        putCart(emptyList())
+        if (inShop) mark(old)
+        else {
+            pending.clear()
+            store.savePending(emptyList())
+            waiting = false
+            syncError = null
+        }
+    }
 
     fun updateOffer(o: Offer) {
         offer = o
@@ -180,9 +217,85 @@ class AppState(ctx: Context, private val scope: CoroutineScope) {
         scope.launch { onDone(withContext(Dispatchers.IO) { runCatching { shop.accountBasket() } }) }
     }
 
+    /** Wysyła cały koszyk, także pozycje dodane przy wyłączonym automacie. */
     fun sendCart(onDone: (Result<SendResult>) -> Unit) {
-        val items = cart
-        scope.launch { onDone(withContext(Dispatchers.IO) { runCatching { shop.send(items) } }) }
+        syncJob?.cancel()
+        val sent = cart.filterNot { it.own }.map(::wanted)
+        val rest = pending.values.filter { p -> sent.none { it.key == p.key } }.map(::current)
+        syncing = true
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching { shop.sync(sent + rest) } }
+            syncing = false
+            r.onSuccess {
+                settle(sent + rest)
+                syncSoon()
+            }
+            onDone(r)
+        }
+    }
+
+    private fun wanted(i: Item) = Wanted(i.key, i.code, i.id, i.qty)
+
+    private fun current(w: Wanted) = w.copy(qty = qty(w.key))
+
+    private fun mark(items: List<Item>) {
+        if (!autoSync) return
+        items.filterNot { it.own }.forEach { pending[it.key] = wanted(it) }
+        store.savePending(pending.values)
+        syncSoon()
+    }
+
+    /** Zdejmuje z kolejki to, co wysłano, o ile ilość w telefonie nie zmieniła się w trakcie. */
+    private fun settle(sent: List<Wanted>) {
+        sent.forEach { if (qty(it.key) == it.qty) pending.remove(it.key) }
+        store.savePending(pending.values)
+        waiting = pending.isNotEmpty()
+        syncError = null
+    }
+
+    /** Czeka chwilę, żeby kilka kliknięć "+" poszło do sklepu jednym zapytaniem. */
+    fun syncSoon(delayMs: Long = 900) {
+        waiting = pending.isNotEmpty()
+        if (pending.isEmpty() || user == null || syncing) return
+        syncJob?.cancel()
+        syncJob = scope.launch {
+            delay(delayMs)
+            syncing = true
+            // Od tego miejsca nie przerywamy, bo zapytania i tak dotarłyby do sklepu.
+            withContext(NonCancellable) {
+                val batch = pending.values.map(::current)
+                val r = withContext(Dispatchers.IO) { runCatching { shop.sync(batch) } }
+                syncing = false
+                r.onSuccess {
+                    settle(batch)
+                    if (it.problems.isNotEmpty()) {
+                        syncError = it.problems.joinToString("\n")
+                        message = "Koszyk w sklepie: " + it.problems.first()
+                    }
+                }.onFailure {
+                    syncError = describe(it)
+                    message = "Nie wysłano do sklepu: " + describe(it)
+                }
+                waiting = pending.isNotEmpty()
+                if (r.isSuccess && pending.isNotEmpty()) again()
+            }
+        }
+    }
+
+    private fun again() {
+        scope.launch { syncSoon() }
+    }
+
+    fun changeAutoSync(on: Boolean) {
+        autoSync = on
+        store.autoSync = on
+        if (!on) {
+            syncJob?.cancel()
+            pending.clear()
+            store.savePending(emptyList())
+            syncError = null
+            waiting = false
+        }
     }
 
     /** Sprawdza aktualne ceny pozycji, szukając każdej po kodzie. */

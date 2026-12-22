@@ -33,7 +33,10 @@ data class Product(
 /** Pozycja koszyka na koncie w sklepie. */
 data class ShopLine(val id: Long, val name: String, val qty: Int)
 
-class SendResult(val added: Int, val problems: List<String>)
+/** Docelowa ilość produktu w koszyku sklepu. */
+data class Wanted(val key: String, val code: String, val id: Long?, val qty: Int)
+
+class SendResult(val problems: List<String>)
 
 data class Category(val name: String, val url: String)
 
@@ -207,6 +210,9 @@ object ShopParser {
 class Shop(private val base: String = SHOP, private val credentials: () -> Pair<String, String>?) {
     private val cookies = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
     private var loggedIn = false
+    private var lastUse = 0L
+
+    private companion object { const val SESSION_MS = 10 * 60 * 1000L }
 
     class LoginFailed : IOException("Sklep odrzucił login albo hasło")
     class Response(val url: String, val html: String)
@@ -224,45 +230,44 @@ class Shop(private val base: String = SHOP, private val credentials: () -> Pair<
         return get(url).let { ShopParser.parse(it.html, it.url) }
     }
 
-    /** Koszyk na koncie. Zawsze loguje się od nowa, żeby nie trafić do koszyka wygasłej, anonimowej sesji. */
+    /** Koszyk na koncie w sklepie. */
     @Synchronized
     fun accountBasket(): List<ShopLine> {
+        // Po przerwie sesja mogła wygasnąć, a wtedy trafilibyśmy do koszyka anonimowego. Lepiej zalogować się od nowa.
         val (user, pass) = credentials() ?: throw IOException("Najpierw zaloguj się do sklepu w Ustawieniach")
-        login(user, pass)
+        if (!loggedIn || System.currentTimeMillis() - lastUse > SESSION_MS) login(user, pass)
         return readBasket()
     }
 
     private fun readBasket() = get("$base/basket/index").let { ShopParser.basket(it.html, it.url) }
 
     /**
-     * Dopełnia koszyk w sklepie do ilości z telefonu, więc ponowne wysłanie niczego nie dubluje.
-     * Niczego w sklepie nie usuwa ani nie zmniejsza. Na końcu sprawdza, co naprawdę jest w koszyku.
+     * Ustawia w koszyku sklepu ilości podanych produktów (0 = usuń). Innych produktów na koncie nie rusza.
+     * Powtórzenie niczego nie dubluje. Na końcu sprawdza, co naprawdę jest w koszyku.
      */
     @Synchronized
-    fun send(items: List<Item>): SendResult {
+    fun sync(wanted: List<Wanted>): SendResult {
         val before = accountBasket().associate { it.id to it.qty }
         val problems = mutableListOf<String>()
-        val wanted = mutableListOf<Pair<Item, Long>>()
-        var added = 0
-        for (item in items.filterNot { it.own }) {
-            val id = item.id ?: search(item.code).products.firstOrNull { it.path == item.key }?.id
+        val known = mutableListOf<Pair<Wanted, Long>>()
+        for (w in wanted) {
+            val id = w.id ?: search(w.code).products.firstOrNull { it.path == w.key }?.id
             if (id == null) {
-                problems += "${item.code}: niedostępny w sklepie"
+                if (w.qty > 0) problems += "${w.code}: niedostępny w sklepie"
                 continue
             }
-            wanted += item to id
-            val missing = item.qty - (before[id] ?: 0)
-            if (missing > 0) {
-                get("$base/basket/add/$id/$missing")
-                added++
-            }
+            known += w to id
+            val now = before[id] ?: 0
+            if (now > w.qty) get("$base/basket/remove/product_id/$id/return/basket")
+            val add = if (now > w.qty) w.qty else w.qty - now
+            if (add > 0) get("$base/basket/add/$id/$add")
         }
         val after = readBasket().associate { it.id to it.qty }
-        wanted.forEach { (item, id) ->
+        known.forEach { (w, id) ->
             val q = after[id] ?: 0
-            if (q != item.qty) problems += "${item.code}: w telefonie ${item.qty}, w sklepie $q"
+            if (q != w.qty) problems += "${w.code}: w telefonie ${w.qty}, w sklepie $q"
         }
-        return SendResult(added, problems)
+        return SendResult(problems)
     }
 
     /** Wypełnia formularz logowania sklepu razem z jego ukrytymi polami. */
@@ -327,6 +332,7 @@ class Shop(private val base: String = SHOP, private val credentials: () -> Pair<
                     body = null
                     return@repeat
                 }
+                lastUse = System.currentTimeMillis()
                 if (code !in 200..299) throw IOException("Sklep odpowiedział błędem $code")
                 val input = if (c.contentEncoding == "gzip") GZIPInputStream(c.inputStream) else c.inputStream
                 return Response(url.toString(), input.use { it.readBytes().toString(Charsets.UTF_8) })

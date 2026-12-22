@@ -60,6 +60,25 @@ class Store(private val ctx: Context) {
         prefs.edit().putString("cart", a.toString()).apply()
     }
 
+    /** Zmiany koszyka, które jeszcze nie dotarły do sklepu (przeżywają brak sieci i zamknięcie aplikacji). */
+    fun loadPending(): List<Wanted> = runCatching {
+        val a = JSONArray(prefs.getString("pending", "[]"))
+        (0 until a.length()).map { i ->
+            val o = a.getJSONObject(i)
+            Wanted(o.getString("key"), o.getString("code"), o.optLong("id").takeIf { it > 0 }, 0)
+        }
+    }.getOrDefault(emptyList())
+
+    fun savePending(items: Collection<Wanted>) {
+        val a = JSONArray()
+        items.forEach { a.put(JSONObject().put("key", it.key).put("code", it.code).put("id", it.id ?: 0L)) }
+        prefs.edit().putString("pending", a.toString()).apply()
+    }
+
+    var autoSync: Boolean
+        get() = prefs.getBoolean("autoSync", true)
+        set(v) = prefs.edit().putBoolean("autoSync", v).apply()
+
     fun loadOffer() = Offer(
         prefs.getString("client", "").orEmpty(), prefs.getString("clientAddress", "").orEmpty(),
         prefs.getInt("margin", 20), prefs.getInt("vat", 23), prefs.getInt("valid", 14), prefs.getString("notes", "").orEmpty(),
