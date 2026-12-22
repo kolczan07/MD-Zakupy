@@ -222,6 +222,7 @@ fun CartScreen(state: AppState, onShop: () -> Unit) {
     var clear by remember { mutableStateOf(false) }
     var own by remember { mutableStateOf(false) }
     var pdf by remember { mutableStateOf(false) }
+    var send by remember { mutableStateOf(false) }
     if (state.cart.isEmpty()) {
         Column(Modifier.fillMaxSize().padding(24.dp), Arrangement.Center, Alignment.CenterHorizontally) {
             Icon(Icons.Default.ShoppingCart, null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -273,7 +274,9 @@ fun CartScreen(state: AppState, onShop: () -> Unit) {
                     Text(money(net) + " netto", style = MaterialTheme.typography.titleLarge)
                     Text(money(percent(net, 123)) + " brutto", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Button({ pdf = true }) { Text("Zrób PDF") }
+                OutlinedButton({ send = true }, enabled = state.cart.any { !it.own }) { Text("Do sklepu") }
+                Spacer(Modifier.width(8.dp))
+                Button({ pdf = true }) { Text("PDF") }
             }
         }
     }
@@ -286,6 +289,67 @@ fun CartScreen(state: AppState, onShop: () -> Unit) {
     )
     if (own) OwnDialog({ own = false }) { n, v, q -> state.addOwn(n, v, q) }
     if (pdf) PdfSheetDialog(state) { pdf = false }
+    if (send) SendDialog(state) { send = false }
+}
+
+/** Wysyłka koszyka na konto w sklepie: najpierw pokazuje, co już tam jest, potem dopiero dodaje. */
+@Composable
+private fun SendDialog(state: AppState, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    var there by remember { mutableStateOf<List<ShopLine>?>(null) }
+    var result by remember { mutableStateOf<SendResult?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var sending by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        state.shopBasket { r -> r.onSuccess { there = it }.onFailure { error = state.describe(it) } }
+    }
+    val lines = there
+    val done = result
+    val problem = error
+    AlertDialog(
+        onDismissRequest = { if (!sending) onClose() },
+        title = { Text(if (done != null) "Koszyk w sklepie" else "Wysłać do koszyka w sklepie?") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                when {
+                    problem != null -> Text(problem, color = MaterialTheme.colorScheme.error)
+                    done != null -> {
+                        Text(if (done.problems.isEmpty()) "Ilości w sklepie się zgadzają." else "Sprawdź w sklepie:")
+                        done.problems.forEach { Text(it, color = MaterialTheme.colorScheme.error) }
+                        Text("Dostawę, płatność i zamówienie kończysz na stronie, po zalogowaniu na to samo konto.")
+                    }
+                    lines == null || sending -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(22.dp))
+                        Text(if (sending) "Wysyłam…" else "Sprawdzam koszyk w sklepie…", Modifier.padding(start = 12.dp))
+                    }
+                    else -> {
+                        Text("Produktów do wysłania: ${state.cart.count { !it.own }}. Własne pozycje zostają w telefonie.")
+                        if (lines.isEmpty()) Text("Koszyk w sklepie jest pusty.")
+                        else {
+                            Text("W koszyku sklepu już jest:", style = MaterialTheme.typography.titleSmall)
+                            lines.forEach { Text("${it.qty} × ${it.name}", style = MaterialTheme.typography.bodyMedium) }
+                            Text("Nic z tego nie usunę. Te same produkty dopełnię do ilości z telefonu.")
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (done != null) TextButton({
+                runCatching { ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("$SHOP/basket/index"))) }
+                onClose()
+            }) { Text("Otwórz w przeglądarce") }
+            else if (problem == null) TextButton({
+                sending = true
+                state.sendCart { r ->
+                    sending = false
+                    r.onSuccess { result = it }.onFailure { error = state.describe(it) + " Część produktów mogła już trafić do koszyka. Ponowne wysłanie ich nie zdubluje." }
+                }
+            }, enabled = lines != null && !sending) { Text("Wyślij") }
+        },
+        dismissButton = { TextButton(onClose, enabled = !sending) { Text("Zamknij") } },
+    )
 }
 
 @Composable

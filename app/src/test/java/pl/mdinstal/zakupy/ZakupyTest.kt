@@ -20,7 +20,7 @@ class ZakupyTest {
         val p = ShopParser.parse(page(card("a", "DS-1/SL", buy(1, "2 933,55", "2 385,00")) + card("b", "DS-2 BLACK", "")), "$SHOP/category/kam")
         assertEquals(listOf("DS-1/SL", "DS-2 BLACK"), p.products.map { it.code })
         val a = p.products[0]
-        assertEquals(238500L, a.net); assertEquals(293355L, a.gross); assertTrue(a.canBuy)
+        assertEquals(238500L, a.net); assertEquals(293355L, a.gross); assertTrue(a.canBuy); assertEquals(1L, a.id)
         assertEquals("$SHOP/media/a.jpg?lm=1", a.image)
         assertNull(p.products[1].net); assertFalse(p.products[1].canBuy)
         assertEquals("$SHOP/category/kam/2", p.next)
@@ -45,5 +45,13 @@ class ZakupyTest {
         assertEquals(86018L, offerNet(items, 20)); assertEquals(30015L, shopNet(items))
         assertEquals("1\u00a0234\u00a0567,05\u00a0zł", money(123456705))
         assertEquals(123450L, parseMoney("1 234,5")); assertNull(parseMoney("abc")); assertNull(parseMoney("-5"))
+    }
+
+    @Test fun readsShopBasket() {
+        val row = """<table><tr><td><a href="/a.html"><img src="/a.jpg"></a><a href="/basket/remove/product_id/15904/return/basket">usuń</a></td>
+            <td>kod: 30956</td><td><a href="/a.html">DS-1 - Kamera</a></td><td>ilość <input type="hidden" value="9"><input type="text" value="3"></td></tr></table>"""
+        assertEquals(listOf(ShopLine(15904, "DS-1 - Kamera", 3)), ShopParser.basket(row, "$SHOP/basket/index"))
+        assertTrue(ShopParser.basket("<p>Twój koszyk jest pusty</p>", "$SHOP/basket/index").isEmpty())
+        assertThrows(java.io.IOException::class.java) { ShopParser.basket("<p>Przerwa techniczna</p>", "$SHOP/basket/index") }
     }
 }

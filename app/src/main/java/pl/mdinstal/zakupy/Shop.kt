@@ -26,7 +26,14 @@ data class Product(
     val net: Long?,
     val gross: Long?,
     val canBuy: Boolean,
+    /** Numer produktu w sklepie, potrzebny do koszyka. */
+    val id: Long? = null,
 )
+
+/** Pozycja koszyka na koncie w sklepie. */
+data class ShopLine(val id: Long, val name: String, val qty: Int)
+
+class SendResult(val added: Int, val problems: List<String>)
 
 data class Category(val name: String, val url: String)
 
@@ -64,6 +71,24 @@ object ShopParser {
     private val CODE = Regex("""Kod producenta:\s*(.+)""", RegexOption.IGNORE_CASE)
     private val IMG = Regex("""\.(jpe?g|png|webp)(\?|$)""", RegexOption.IGNORE_CASE)
 
+    private val ADD_ID = Regex("""/basket/add/(\d+)""")
+    private val REMOVE_ID = Regex("""/basket/remove/product_id/(\d+)""")
+
+    /** Koszyk ze strony /basket/index. Gdy strona wygląda inaczej niż zwykle, zgłasza błąd zamiast udawać pusty koszyk. */
+    fun basket(html: String, url: String): List<ShopLine> {
+        val doc = Jsoup.parse(html, url)
+        val lines = doc.select("a[href*=/basket/remove/product_id/]").mapNotNull { a ->
+            val id = REMOVE_ID.find(a.attr("href"))?.groupValues?.get(1)?.toLongOrNull() ?: return@mapNotNull null
+            val row = a.closest("tr") ?: throw IOException("Nie umiem odczytać koszyka w sklepie")
+            val qty = row.select("input:not([type=hidden])").firstNotNullOfOrNull { it.attr("value").trim().toIntOrNull() }
+                ?: throw IOException("Nie umiem odczytać ilości w koszyku sklepu")
+            val name = row.select("a[href]").filter { productPath(it) != null }.map { it.text().trim() }.firstOrNull { it.isNotEmpty() }
+            ShopLine(id, name ?: "Produkt $id", qty)
+        }.distinctBy { it.id }
+        if (lines.isEmpty() && !doc.text().contains("koszyk jest pusty", ignoreCase = true)) throw IOException("Nie umiem odczytać koszyka w sklepie")
+        return lines
+    }
+
     fun parse(html: String, url: String): ListPage {
         val doc = Jsoup.parse(html, url)
         val groups = LinkedHashMap<String, MutableList<Element>>()
@@ -80,6 +105,7 @@ object ShopParser {
             Product(
                 path, name, code ?: name.substringBefore(" - ").trim(),
                 links.firstNotNullOfOrNull(::image) ?: image(card), net, gross, basket != null && net != null,
+                basket?.let { ADD_ID.find(it.attr("href"))?.groupValues?.get(1)?.toLongOrNull() },
             ) to (code != null)
         }
         // Gdy lista ma kody producenta, reszta linków to bloki "polecane" albo stopka.
@@ -196,6 +222,47 @@ class Shop(private val base: String = SHOP, private val credentials: () -> Pair<
         // sesja wygasła: jedna próba ponownego logowania
         login(cred.first, cred.second)
         return get(url).let { ShopParser.parse(it.html, it.url) }
+    }
+
+    /** Koszyk na koncie. Zawsze loguje się od nowa, żeby nie trafić do koszyka wygasłej, anonimowej sesji. */
+    @Synchronized
+    fun accountBasket(): List<ShopLine> {
+        val (user, pass) = credentials() ?: throw IOException("Najpierw zaloguj się do sklepu w Ustawieniach")
+        login(user, pass)
+        return readBasket()
+    }
+
+    private fun readBasket() = get("$base/basket/index").let { ShopParser.basket(it.html, it.url) }
+
+    /**
+     * Dopełnia koszyk w sklepie do ilości z telefonu, więc ponowne wysłanie niczego nie dubluje.
+     * Niczego w sklepie nie usuwa ani nie zmniejsza. Na końcu sprawdza, co naprawdę jest w koszyku.
+     */
+    @Synchronized
+    fun send(items: List<Item>): SendResult {
+        val before = accountBasket().associate { it.id to it.qty }
+        val problems = mutableListOf<String>()
+        val wanted = mutableListOf<Pair<Item, Long>>()
+        var added = 0
+        for (item in items.filterNot { it.own }) {
+            val id = item.id ?: search(item.code).products.firstOrNull { it.path == item.key }?.id
+            if (id == null) {
+                problems += "${item.code}: niedostępny w sklepie"
+                continue
+            }
+            wanted += item to id
+            val missing = item.qty - (before[id] ?: 0)
+            if (missing > 0) {
+                get("$base/basket/add/$id/$missing")
+                added++
+            }
+        }
+        val after = readBasket().associate { it.id to it.qty }
+        wanted.forEach { (item, id) ->
+            val q = after[id] ?: 0
+            if (q != item.qty) problems += "${item.code}: w telefonie ${item.qty}, w sklepie $q"
+        }
+        return SendResult(added, problems)
     }
 
     /** Wypełnia formularz logowania sklepu razem z jego ukrytymi polami. */

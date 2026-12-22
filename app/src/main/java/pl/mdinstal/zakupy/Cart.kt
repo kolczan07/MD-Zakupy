@@ -9,6 +9,7 @@ data class Item(
     val net: Long,
     val qty: Int,
     val own: Boolean = false,
+    val id: Long? = null,
 )
 
 data class Offer(val client: String = "", val address: String = "", val margin: Int = 20, val vat: Int = 23, val validDays: Int = 14, val notes: String = "")

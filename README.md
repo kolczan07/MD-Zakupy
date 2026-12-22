@@ -4,6 +4,7 @@ Natywna aplikacja Android (Kotlin, Jetpack Compose) do zakupów w sklepie sklep-
 
 - wyszukiwarka i kategorie, ceny konta B2B po zalogowaniu
 - koszyk na telefonie, odświeżanie cen, własne pozycje (np. montaż)
+- wysyłka koszyka na konto w sklepie (bez dublowania i bez usuwania tego, co tam jest)
 - PDF: oferta dla klienta z marżą, lista zakupów, zamówienie do EC System
 
 APK buduje GitHub Actions po każdym pushu na `main` i publikuje w wydaniu `latest`.

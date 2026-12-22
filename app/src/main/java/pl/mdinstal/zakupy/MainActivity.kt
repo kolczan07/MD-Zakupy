@@ -119,7 +119,7 @@ class AppState(ctx: Context, private val scope: CoroutineScope) {
         }
     }
 
-    private fun describe(e: Throwable) = when (e) {
+    fun describe(e: Throwable) = when (e) {
         is Shop.LoginFailed -> "Sklep odrzucił login albo hasło. Popraw je w Ustawieniach."
         is java.net.UnknownHostException -> "Brak połączenia z internetem."
         is java.net.SocketTimeoutException -> "Sklep nie odpowiada. Spróbuj ponownie."
@@ -155,7 +155,7 @@ class AppState(ctx: Context, private val scope: CoroutineScope) {
     fun setQty(p: Product, n: Int) {
         val net = p.net ?: return
         if (cart.any { it.key == p.path }) setQty(p.path, n)
-        else if (n > 0) putCart(cart + Item(p.path, p.name, p.code, p.image, net, n))
+        else if (n > 0) putCart(cart + Item(p.path, p.name, p.code, p.image, net, n, id = p.id))
     }
 
     fun setQty(key: String, n: Int) =
@@ -174,6 +174,15 @@ class AppState(ctx: Context, private val scope: CoroutineScope) {
     fun updateCompany(c: Company) {
         company = c
         store.saveCompany(c)
+    }
+
+    fun shopBasket(onDone: (Result<List<ShopLine>>) -> Unit) {
+        scope.launch { onDone(withContext(Dispatchers.IO) { runCatching { shop.accountBasket() } }) }
+    }
+
+    fun sendCart(onDone: (Result<SendResult>) -> Unit) {
+        val items = cart
+        scope.launch { onDone(withContext(Dispatchers.IO) { runCatching { shop.send(items) } }) }
     }
 
     /** Sprawdza aktualne ceny pozycji, szukając każdej po kodzie. */

@@ -44,6 +44,7 @@ class Store(private val ctx: Context) {
             Item(
                 o.getString("key"), o.getString("name"), o.getString("code"), o.optString("image").ifEmpty { null },
                 o.getLong("net"), o.getInt("qty"), o.optBoolean("own"),
+                o.optLong("id").takeIf { it > 0 },
             )
         }
     }.getOrDefault(emptyList())
@@ -53,7 +54,7 @@ class Store(private val ctx: Context) {
         items.forEach {
             a.put(
                 JSONObject().put("key", it.key).put("name", it.name).put("code", it.code).put("image", it.image.orEmpty())
-                    .put("net", it.net).put("qty", it.qty).put("own", it.own),
+                    .put("net", it.net).put("qty", it.qty).put("own", it.own).put("id", it.id ?: 0L),
             )
         }
         prefs.edit().putString("cart", a.toString()).apply()
