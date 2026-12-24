@@ -151,4 +151,17 @@ class ZakupyTest {
             assertEquals(mapOf("7" to 4), basket)
         } finally { srv.close() }
     }
+
+    @Test fun basketOtherLayouts() {
+        val u = "$SHOP/basket/index"
+        val div = """<main><h1>Koszyk</h1><div><div><a href="/a.html">A</a><input type="hidden" value="9"><input type="number" value="2"><button data-url="/basket/remove/product_id/7/return/basket">x</button></div>
+            <div><a href="/b.html">B</a><input value="5"><a href="/basket/remove/product_id/8/return/basket">usuń</a></div></div></main>"""
+        assertEquals(listOf(ShopLine("7", "/a.html", "A", 2), ShopLine("8", "/b.html", "B", 5)), ShopParser.basket(div, u))
+        assertTrue(ShopParser.basket("<main><p>Twój koszyk&nbsp;jest&nbsp;pusty</p></main>", u).isEmpty())
+        assertTrue(ShopParser.basket("<main><h1>Koszyk</h1><p>Dodaj coś</p></main>", u).isEmpty())
+        // widać produkt, ale nie da się go odczytać: błąd z opisem, a nie pusty koszyk
+        val e = assertThrows(java.io.IOException::class.java) { ShopParser.basket("<main><h1>Koszyk</h1><table><tr><td><a href=/a.html>A</a></td></tr></table></main>", u) }
+        assertTrue(e.message!!.contains("tr 1"))
+        assertThrows(java.io.IOException::class.java) { ShopParser.basket("<main><h1>Koszyk</h1></main>", "$SHOP/user/loginUser") }
+    }
 }

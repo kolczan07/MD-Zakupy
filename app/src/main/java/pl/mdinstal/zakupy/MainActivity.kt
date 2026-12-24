@@ -318,7 +318,7 @@ class AppState(ctx: Context, private val scope: CoroutineScope) {
                     }
                 }.onFailure {
                     syncError = describe(it)
-                    message = "Nie wysłano do sklepu: " + describe(it)
+                    message = "Nie wysłano do sklepu: " + describe(it).substringBefore('\n')
                 }
                 waiting = pending.isNotEmpty()
                 if (r.isSuccess && pending.isNotEmpty()) again()

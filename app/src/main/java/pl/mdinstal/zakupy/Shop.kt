@@ -101,22 +101,61 @@ object ShopParser {
     private val IMG = Regex("""\.(jpe?g|png|webp)(\?|$)""", RegexOption.IGNORE_CASE)
 
     private val ADD_ID = Regex("""/basket/add/(\d+)""")
-    private val REMOVE_ID = Regex("""/basket/remove/product_id/([0-9A-Za-z_-]+)""")
+    private val REMOVE_ID = Regex("""/basket/remove/(?:product_id/|id/)?([0-9A-Za-z_-]+)""")
 
-    /** Koszyk ze strony /basket/index. Gdy strona wygląda inaczej niż zwykle, zgłasza błąd zamiast udawać pusty koszyk. */
+    /**
+     * Koszyk ze strony /basket/index. Nie zakłada tabeli, bo po zalogowaniu układ bywa inny.
+     * Gdy na stronie widać produkty, których nie umie odczytać, zgłasza błąd zamiast udawać pusty koszyk.
+     */
     fun basket(html: String, url: String): List<ShopLine> {
         val doc = Jsoup.parse(html, url)
-        val lines = doc.select("a[href*=/basket/remove/product_id/]").mapNotNull { a ->
-            val key = REMOVE_ID.find(a.attr("href"))?.groupValues?.get(1) ?: return@mapNotNull null
-            val row = a.closest("tr") ?: throw IOException("Nie umiem odczytać koszyka w sklepie")
-            val qty = row.select("input:not([type=hidden])").firstNotNullOfOrNull { it.attr("value").trim().toIntOrNull() }
-                ?: throw IOException("Nie umiem odczytać ilości w koszyku sklepu")
-            val links = row.select("a[href]").filter { productPath(it) != null }
-            val name = links.map { it.text().trim() }.firstOrNull { it.isNotEmpty() }
-            ShopLine(key, links.firstOrNull()?.let(::productPath), name ?: "Produkt $key", qty)
-        }.distinctBy { it.key }
-        if (lines.isEmpty() && !doc.text().contains("koszyk jest pusty", ignoreCase = true)) throw IOException("Nie umiem odczytać koszyka w sklepie")
-        return lines
+        if (!URL(url).path.startsWith("/basket")) throw unreadable(doc, url)
+        val lines = doc.select("[href*=/basket/remove/], [action*=/basket/remove/], [data-href*=/basket/remove/], [data-url*=/basket/remove/], [onclick*=/basket/remove/]")
+            .mapNotNull { a ->
+                val key = removeKey(a) ?: return@mapNotNull null
+                val row = basketRow(a, key) ?: throw unreadable(doc, url)
+                val links = row.select("a[href]").filter { productPath(it) != null }
+                val name = links.map { it.text().trim() }.firstOrNull { it.isNotEmpty() }
+                ShopLine(key, links.firstOrNull()?.let(::productPath), name ?: "Produkt $key", quantity(row)!!)
+            }.distinctBy { it.key }
+        if (lines.isNotEmpty()) return lines
+        val main = doc.selectFirst("main, [role=main]") ?: doc.body()
+        val saysEmpty = main.allElements.any { e ->
+            val t = e.text().replace('\u00a0', ' ')
+            t.length < 200 && t.contains("koszyk", true) && Regex("pust|brak produkt|nie ma produkt|nie zawiera", RegexOption.IGNORE_CASE).containsMatchIn(t)
+        }
+        val hasProducts = html.contains("basket/remove") || main.select("table a[href], form a[href]").any { productPath(it) != null }
+        val isBasket = main.select("h1, h2, h3, li, title").any { it.text().contains("koszyk", true) }
+        if (saysEmpty || isBasket && !hasProducts) return emptyList()
+        throw unreadable(doc, url)
+    }
+
+    private fun removeKey(e: Element) = e.attributes().firstNotNullOfOrNull { REMOVE_ID.find(it.value)?.groupValues?.get(1) }
+
+    /** Najbliższy przodek z ilością, w którym jest tylko ta jedna pozycja. */
+    private fun basketRow(a: Element, key: String): Element? {
+        var el: Element? = a
+        while (el != null && el.tagName() != "body") {
+            if (el.allElements.any { e -> removeKey(e).let { it != null && it != key } }) return null
+            if (quantity(el) != null) return el
+            el = el.parent()
+        }
+        return null
+    }
+
+    private fun quantity(row: Element): Int? =
+        row.select("input:not([type=hidden]):not([type=checkbox]):not([type=radio])").firstNotNullOfOrNull { it.attr("value").trim().toIntOrNull() }
+            ?: row.select("select option[selected]").firstNotNullOfOrNull { it.attr("value").trim().toIntOrNull() }
+
+    /** Błąd z opisem budowy strony (bez danych osobowych), żeby ze zrzutu ekranu było wiadomo, co poprawić. */
+    private fun unreadable(doc: Document, url: String): IOException {
+        val main = doc.selectFirst("main, [role=main]") ?: doc.body()
+        val links = Regex("""/basket/[A-Za-z_/]+""").findAll(doc.outerHtml()).map { it.value }.distinct().take(8).joinToString(" ")
+        val heads = main.select("h1, h2").map { it.text().take(40) }.take(3).joinToString(" | ")
+        return IOException(
+            "Nie umiem odczytać koszyka w sklepie\nDla Claude: ${URL(url).path}; [$heads]; tr ${main.select("tr").size}, " +
+                "input ${main.select("input").size}, hasło ${doc.select("input[type=password]").size}, usuń ${main.select("a:contains(usuń)").size}; $links",
+        )
     }
 
     private val MEDIA = Regex("""/media/products/([0-9a-f]+)/images/[^"'\s?<>(),&]+\.(?:jpe?g|png|webp)(?:\?lm=\d+)?""", RegexOption.IGNORE_CASE)
