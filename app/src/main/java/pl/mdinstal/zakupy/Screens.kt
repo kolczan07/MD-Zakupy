@@ -411,7 +411,7 @@ private fun SendDialog(state: AppState, onClose: () -> Unit) {
                         if (lines.isEmpty()) Text("Koszyk w sklepie jest pusty.")
                         else {
                             Text("W koszyku sklepu już jest:", style = MaterialTheme.typography.titleSmall)
-                            lines.forEach { Text("${it.qty} × ${it.name}", style = MaterialTheme.typography.bodyMedium) }
+                            lines.forEach { Text("${it.qty ?: "?"} × ${it.name}", style = MaterialTheme.typography.bodyMedium) }
                             Text("Produkty z telefonu ustawię na ilość z telefonu. Pozostałych nie ruszę.")
                         }
                     }

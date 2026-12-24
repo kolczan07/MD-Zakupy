@@ -314,7 +314,7 @@ class AppState(ctx: Context, private val scope: CoroutineScope) {
                     settle(batch)
                     if (it.problems.isNotEmpty()) {
                         syncError = it.problems.joinToString("\n")
-                        message = "Koszyk w sklepie: " + it.problems.first()
+                        message = "Koszyk w sklepie: " + it.problems.first().substringBefore('\n')
                     }
                 }.onFailure {
                     syncError = describe(it)

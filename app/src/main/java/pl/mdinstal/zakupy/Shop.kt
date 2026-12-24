@@ -34,8 +34,11 @@ data class Product(
     val stock: String? = null,
 )
 
-/** Pozycja koszyka na koncie w sklepie. [key] to numer produktu, a dla produktu z opcjami skrót nadany przez sklep. */
-data class ShopLine(val key: String, val path: String?, val name: String, val qty: Int)
+/**
+ * Pozycja koszyka na koncie w sklepie. [key] to numer produktu, a dla produktu z opcjami skrót nadany przez sklep.
+ * null w [key] albo [qty] oznacza, że tej wartości nie dało się odczytać; [debug] opisuje wtedy wiersz.
+ */
+data class ShopLine(val key: String?, val path: String?, val name: String, val qty: Int?, val debug: String? = null)
 
 /** Docelowa ilość produktu w koszyku sklepu. */
 data class Wanted(val key: String, val code: String, val id: Long?, val qty: Int)
@@ -104,48 +107,82 @@ object ShopParser {
     private val REMOVE_ID = Regex("""/basket/remove/(?:product_id/|id/)?([0-9A-Za-z_-]+)""")
 
     /**
-     * Koszyk ze strony /basket/index. Nie zakłada tabeli, bo po zalogowaniu układ bywa inny.
-     * Gdy na stronie widać produkty, których nie umie odczytać, zgłasza błąd zamiast udawać pusty koszyk.
+     * Koszyk ze strony /basket/index. Wiersz, którego nie da się w pełni odczytać, zostaje z pustą ilością,
+     * żeby nie blokował pozostałych produktów. Błąd jest dopiero wtedy, gdy nie wiadomo, co w koszyku leży.
      */
     fun basket(html: String, url: String): List<ShopLine> {
         val doc = Jsoup.parse(html, url)
         if (!URL(url).path.startsWith("/basket")) throw unreadable(doc, url)
-        val lines = doc.select("[href*=/basket/remove/], [action*=/basket/remove/], [data-href*=/basket/remove/], [data-url*=/basket/remove/], [onclick*=/basket/remove/]")
-            .mapNotNull { a ->
-                val key = removeKey(a) ?: return@mapNotNull null
-                val row = basketRow(a, key) ?: throw unreadable(doc, url)
-                val links = row.select("a[href]").filter { productPath(it) != null }
-                val name = links.map { it.text().trim() }.firstOrNull { it.isNotEmpty() }
-                ShopLine(key, links.firstOrNull()?.let(::productPath), name ?: "Produkt $key", quantity(row)!!)
-            }.distinctBy { it.key }
-        if (lines.isNotEmpty()) return lines
         val main = doc.selectFirst("main, [role=main]") ?: doc.body()
+        val rows = main.select("tr").filter { tr ->
+            tr.select("tr").size == 1 && (removeKeyIn(tr) != null || tr.select("a[href]").any { productPath(it) != null } || tr.selectFirst("a:contains(usuń)") != null)
+        }.toMutableList<Element>()
+        main.allElements.filter { it.closest("tr") == null }.forEach { e -> removeKey(e)?.let { rows += basketRow(e, it) } }
+        val lines = rows.distinct().map { row ->
+            val links = row.select("a[href]").filter { productPath(it) != null }
+            val path = links.firstOrNull()?.let(::productPath)
+            val key = removeKeyIn(row)
+            if (key == null && path == null) throw unreadable(doc, url)
+            val qty = quantity(row)
+            ShopLine(
+                key, path, links.map { it.text().trim() }.firstOrNull { it.isNotEmpty() } ?: "Produkt $key", qty,
+                if (qty == null || key == null) describe(row) else null,
+            )
+        }.distinctBy { it.key ?: it.path }
+        if (lines.isNotEmpty()) return lines
         val saysEmpty = main.allElements.any { e ->
             val t = e.text().replace('\u00a0', ' ')
             t.length < 200 && t.contains("koszyk", true) && Regex("pust|brak produkt|nie ma produkt|nie zawiera", RegexOption.IGNORE_CASE).containsMatchIn(t)
         }
-        val hasProducts = html.contains("basket/remove") || main.select("table a[href], form a[href]").any { productPath(it) != null }
-        val isBasket = main.select("h1, h2, h3, li, title").any { it.text().contains("koszyk", true) }
+        val hasProducts = html.contains("basket/remove") || main.select("form a[href]").any { productPath(it) != null }
+        val isBasket = main.select("h1, h2, h3, li").any { it.text().contains("koszyk", true) }
         if (saysEmpty || isBasket && !hasProducts) return emptyList()
         throw unreadable(doc, url)
     }
 
-    private fun removeKey(e: Element) = e.attributes().firstNotNullOfOrNull { REMOVE_ID.find(it.value)?.groupValues?.get(1) }
+    private fun removeKey(e: Element) = e.attributes().firstNotNullOfOrNull { keyFrom(it.value) }
 
-    /** Najbliższy przodek z ilością, w którym jest tylko ta jedna pozycja. */
-    private fun basketRow(a: Element, key: String): Element? {
+    private fun keyFrom(text: String) = REMOVE_ID.find(text.replace("\\/", "/"))?.groupValues?.get(1)?.takeIf { it !in setOf("product_id", "id", "return") }
+
+    private fun removeKeyIn(row: Element) = row.allElements.firstNotNullOfOrNull(::removeKey) ?: keyFrom(row.outerHtml())
+
+    /** Najbliższy przodek z ilością, w którym jest tylko ta jedna pozycja; bez ilości największy taki przodek. */
+    private fun basketRow(a: Element, key: String): Element {
+        var best = a
         var el: Element? = a
-        while (el != null && el.tagName() != "body") {
-            if (el.allElements.any { e -> removeKey(e).let { it != null && it != key } }) return null
-            if (quantity(el) != null) return el
+        while (el != null && el.tagName() !in setOf("body", "main")) {
+            if (el.allElements.any { e -> removeKey(e).let { it != null && it != key } }) break
+            best = el
+            if (quantity(el) != null) break
             el = el.parent()
         }
-        return null
+        return best
     }
 
-    private fun quantity(row: Element): Int? =
-        row.select("input:not([type=hidden]):not([type=checkbox]):not([type=radio])").firstNotNullOfOrNull { it.attr("value").trim().toIntOrNull() }
-            ?: row.select("select option[selected]").firstNotNullOfOrNull { it.attr("value").trim().toIntOrNull() }
+    private val COUNT = Regex("""^\s*(\d{1,5})(?:[.,]0+)?\s*(?:szt\.?)?\s*$""", RegexOption.IGNORE_CASE)
+    private val COUNT_NAME = Regex("quant|ilo[sś][cć]|count|amount|num", RegexOption.IGNORE_CASE)
+
+    private fun count(s: String) = COUNT.find(s)?.groupValues?.get(1)?.toInt()
+
+    private fun quantity(row: Element): Int? {
+        val inputs = row.select("input:not([type=checkbox]):not([type=radio])")
+        val visible = inputs.filter { it.attr("type").lowercase() != "hidden" }
+        visible.firstNotNullOfOrNull { count(it.attr("value")) }?.let { return it }
+        row.select("select option[selected], textarea").firstNotNullOfOrNull { count(it.attr("value").ifEmpty { it.text() }) }?.let { return it }
+        inputs.filter { COUNT_NAME.containsMatchIn(it.attr("name") + " " + it.id() + " " + it.className()) }
+            .firstNotNullOfOrNull { count(it.attr("value")) }?.let { return it }
+        val text = row.text().replace('\u00a0', ' ')
+        Regex("""ilość\s*:?\s*(\d{1,5})(?![\d,.])""", RegexOption.IGNORE_CASE).find(text)?.let { return it.groupValues[1].toInt() }
+        // Ostatecznie z cen: suma podzielona przez cenę sztuki, tylko gdy wychodzi równo.
+        fun price(label: String) = Regex("$label\\s*:?\\s*(\\d[\\d ]*,\\d{2})", RegexOption.IGNORE_CASE).find(text)?.let { grosze(it.groupValues[1]) }?.takeIf { it > 0 }
+        val sum = price("suma") ?: return null
+        return listOfNotNull(price("brutto"), price("netto")).firstOrNull { sum % it == 0L }?.let { (sum / it).toInt() }
+    }
+
+    /** Budowa wiersza koszyka: pola i odnośniki, bez reszty strony. */
+    private fun describe(row: Element): String =
+        row.tagName() + ": " + row.select("input, select, textarea, button").take(6).joinToString(" ") { "${it.tagName()}[${it.attr("type")},${it.attr("name")},${it.attr("value").take(8)}]" } +
+            " " + row.select("a").take(4).joinToString(" ") { it.attr("href").take(60) } + " " + row.text().take(160)
 
     /** Błąd z opisem budowy strony (bez danych osobowych), żeby ze zrzutu ekranu było wiadomo, co poprawić. */
     private fun unreadable(doc: Document, url: String): IOException {
@@ -154,7 +191,8 @@ object ShopParser {
         val heads = main.select("h1, h2").map { it.text().take(40) }.take(3).joinToString(" | ")
         return IOException(
             "Nie umiem odczytać koszyka w sklepie\nDla Claude: ${URL(url).path}; [$heads]; tr ${main.select("tr").size}, " +
-                "input ${main.select("input").size}, hasło ${doc.select("input[type=password]").size}, usuń ${main.select("a:contains(usuń)").size}; $links",
+                "input ${main.select("input").size}, usuń ${main.select("a:contains(usuń)").size}; $links; " +
+                (main.selectFirst("a:contains(usuń)")?.let { describe(it.closest("tr") ?: it.parent() ?: it) } ?: ""),
         )
     }
 
@@ -437,35 +475,54 @@ class Shop(private val base: String = SHOP, private val credentials: () -> Pair<
     fun sync(wanted: List<Wanted>): SendResult {
         val before = accountBasket()
         val problems = mutableListOf<String>()
-        val known = mutableListOf<Pair<Wanted, String>>()
+        val sent = mutableListOf<Wanted>()
+        fun List<ShopLine>.of(w: Wanted, id: Long?) = filter { it.path == w.key || id != null && it.key == id.toString() }
+        val ids = HashMap<String, Long?>()
         for (w in wanted) {
-            val same = before.filter { it.path == w.key }
-            if (w.id == null && same.sumOf { it.qty } == w.qty) continue
-            val found = if (w.id == null && w.qty > 0) search(w.code).products.firstOrNull { it.path == w.key } else null
-            val id = (w.id ?: found?.id)?.toString()
-            if (id == null) {
-                // Produkt z opcjami: sami ich nie wybieramy, bo zmieniają cenę. Usunąć umiemy, gdy pozycja jest jedna.
-                val line = same.singleOrNull()
-                if (w.qty == 0 && line != null) {
-                    get("$base/basket/remove/product_id/${line.key}/return/basket")
-                    known += w to line.key
-                } else problems += w.code + when {
-                    w.qty == 0 -> ": usuń go w koszyku na stronie sklepu"
-                    found?.options == true || same.isNotEmpty() -> ": ma opcje do wyboru, ustaw ${w.qty} szt. na stronie sklepu"
+            val same = before.of(w, w.id)
+            val now = if (same.any { it.qty == null }) null else same.sumOf { it.qty!! }
+            if (now == w.qty) continue
+            // Zmniejszenie ilości to usunięcie i dodanie od nowa, więc trzeba znać identyfikatory wszystkich pozycji.
+            val removable = same.all { it.key != null }
+            if (w.qty == 0) {
+                if (removable && (w.id != null || same.size == 1)) {
+                    same.forEach { get("$base/basket/remove/product_id/${it.key}/return/basket") }
+                    sent += w
+                    ids[w.key] = w.id
+                } else problems += "${w.code}: usuń go w koszyku na stronie sklepu"
+                continue
+            }
+            if (now == null) {
+                problems += "${w.code}: jest już w koszyku sklepu, ustaw tam ${w.qty} szt.\nDla Claude: " + same.first { it.qty == null }.debug
+                continue
+            }
+            val found = if (w.id == null) search(w.code).products.firstOrNull { it.path == w.key } else null
+            val id = w.id ?: found?.id
+            if (id == null || now > w.qty && !removable) {
+                problems += w.code + when {
+                    // Opcji sami nie wybieramy, bo zmieniają cenę.
+                    found?.options == true || same.isNotEmpty() -> ": ${if (found?.options == true) "ma opcje do wyboru, " else ""}ustaw ${w.qty} szt. na stronie sklepu"
                     else -> ": niedostępny w sklepie"
                 }
                 continue
             }
-            known += w to id
-            val now = before.firstOrNull { it.key == id }?.qty ?: 0
-            if (now > w.qty) get("$base/basket/remove/product_id/$id/return/basket")
-            val add = if (now > w.qty) w.qty else w.qty - now
-            if (add > 0) get("$base/basket/add/$id/$add")
+            if (now > w.qty) same.forEach { get("$base/basket/remove/product_id/${it.key}/return/basket") }
+            get("$base/basket/add/$id/${if (now > w.qty) w.qty else w.qty - now}")
+            sent += w
+            ids[w.key] = id
         }
-        val after = readBasket().associate { it.key to it.qty }
-        known.forEach { (w, id) ->
-            val q = after[id] ?: 0
-            if (q != w.qty) problems += "${w.code}: w telefonie ${w.qty}, w sklepie $q"
+        if (sent.isEmpty()) return SendResult(problems)
+        // Zmiany już poszły, więc kłopot z odczytem to uwaga, a nie błąd: ponowienie mogłoby zdublować produkty.
+        val after = try {
+            readBasket()
+        } catch (e: IOException) {
+            return SendResult(problems + ("Wysłane, ale nie umiem tego potwierdzić. Sprawdź koszyk na stronie. " + e.message))
+        }
+        sent.forEach { w ->
+            val lines = after.of(w, ids[w.key])
+            val bad = lines.firstOrNull { it.qty == null }
+            if (bad != null) problems += "${w.code}: wysłany, ale nie umiem potwierdzić ilości. Sprawdź na stronie.\nDla Claude: ${bad.debug}"
+            else lines.sumOf { it.qty!! }.let { q -> if (q != w.qty) problems += "${w.code}: w telefonie ${w.qty}, w sklepie $q" }
         }
         return SendResult(problems)
     }

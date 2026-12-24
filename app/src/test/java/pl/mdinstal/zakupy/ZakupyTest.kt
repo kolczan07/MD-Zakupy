@@ -125,7 +125,7 @@ class ZakupyTest {
                 u.startsWith("/basket") && basket.isEmpty() -> "Twój koszyk jest pusty"
                 else -> "<table>" + basket.entries.joinToString("") { (k, q) ->
                     val path = if (k == "7") "/a.html" else "/isc.html"
-                    "<tr><td><a href=/basket/remove/product_id/$k/return/basket>usuń</a><a href=$path>N</a><input type=text value=$q></td></tr>"
+                    "<tr><td><a href=/basket/remove/product_id/$k/return/basket>usuń</a><a href=$path>N</a><input type=text value=${if (q < 0) "" else q}></td></tr>"
                 } + "</table>"
             }
         }
@@ -149,6 +149,11 @@ class ZakupyTest {
             val r = shop.sync(listOf(Wanted("/a.html", "A", 7, 4), Wanted("/opt.html", "OPT", null, 10), Wanted("/isc.html", "ISC", null, 0)))
             assertEquals(listOf("OPT: ma opcje do wyboru, ustaw 10 szt. na stronie sklepu"), r.problems)
             assertEquals(mapOf("7" to 4), basket)
+            // nieczytelna ilość cudzego produktu nie blokuje wysyłki, a własnego nie dubluje
+            basket["55"] = -1
+            assertTrue(shop.sync(listOf(Wanted("/a.html", "A", 7, 2))).problems.isEmpty()); assertEquals(2, basket["7"])
+            basket["7"] = -1; calls.clear()
+            assertTrue(shop.sync(listOf(Wanted("/a.html", "A", 7, 5))).problems.single().startsWith("A: jest już")); assertTrue(calls.isEmpty())
         } finally { srv.close() }
     }
 
@@ -160,8 +165,13 @@ class ZakupyTest {
         assertTrue(ShopParser.basket("<main><p>Twój koszyk&nbsp;jest&nbsp;pusty</p></main>", u).isEmpty())
         assertTrue(ShopParser.basket("<main><h1>Koszyk</h1><p>Dodaj coś</p></main>", u).isEmpty())
         // widać produkt, ale nie da się go odczytać: błąd z opisem, a nie pusty koszyk
-        val e = assertThrows(java.io.IOException::class.java) { ShopParser.basket("<main><h1>Koszyk</h1><table><tr><td><a href=/a.html>A</a></td></tr></table></main>", u) }
+        val e = assertThrows(java.io.IOException::class.java) { ShopParser.basket("<main><h1>Koszyk</h1><table><tr><td><a href=/x>usuń</a></td></tr></table></main>", u) }
         assertTrue(e.message!!.contains("tr 1"))
+        val row = { q: String -> ShopParser.basket("<main><table><tr><th></th></tr><tr><td><a href=/a.html>A</a><a href='#' onclick=\"go('/basket/remove/product_id/7/return/basket')\">usuń</a></td><td>$q</td></tr></table></main>", u).single() }
+        assertEquals("7", row("").key); assertNull(row("").qty); assertNotNull(row("").debug)
+        assertEquals(10, row("<input value='10,00'>").qty); assertEquals(3, row("<input value='3 szt.'>").qty)
+        assertEquals(4, row("<input type=hidden name=quantity[7] value=4>").qty); assertEquals(6, row("ilość: 6").qty)
+        assertEquals(10, row("netto: 70,00 zł brutto: 86,10 zł suma: 861,00 zł").qty)
         assertThrows(java.io.IOException::class.java) { ShopParser.basket("<main><h1>Koszyk</h1></main>", "$SHOP/user/loginUser") }
     }
 }
