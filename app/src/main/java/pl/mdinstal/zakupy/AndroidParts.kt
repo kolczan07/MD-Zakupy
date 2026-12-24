@@ -79,6 +79,11 @@ class Store(private val ctx: Context) {
         get() = prefs.getBoolean("autoSync", true)
         set(v) = prefs.edit().putBoolean("autoSync", v).apply()
 
+    /** Produkty jako kafelki ze zdjęciami (true) albo lista. */
+    var gallery: Boolean
+        get() = prefs.getBoolean("gallery", true)
+        set(v) = prefs.edit().putBoolean("gallery", v).apply()
+
     fun loadOffer() = Offer(
         prefs.getString("client", "").orEmpty(), prefs.getString("clientAddress", "").orEmpty(),
         prefs.getInt("margin", 20), prefs.getInt("vat", 23), prefs.getInt("valid", 14), prefs.getString("notes", "").orEmpty(),

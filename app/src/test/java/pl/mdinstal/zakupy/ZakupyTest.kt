@@ -54,4 +54,35 @@ class ZakupyTest {
         assertTrue(ShopParser.basket("<p>Twój koszyk jest pusty</p>", "$SHOP/basket/index").isEmpty())
         assertThrows(java.io.IOException::class.java) { ShopParser.basket("<p>Przerwa techniczna</p>", "$SHOP/basket/index") }
     }
+
+    // Struktura jak na stronie produktu sklep-ecsystem.pl
+    private val media = "/media/products/c900de/images"
+    private val detail = """<html><head><meta property="og:image" content="$SHOP$media/thumbnail/big_a.jpg?lm=1"></head><body><main>
+        <img src="/css/load.gif" data-src="$media/thumbnail/large_a.jpg?lm=1"><img data-src="$media/thumbnail/small_b_2.jpg?lm=2"><a data-full="$media/thumbnail/big_b_2.jpg?lm=2"></a>
+        <h1>DS-1 - Kamera</h1><div><div><span>Kod:</span><span>33284</span></div><div><span>Kod producenta:</span><span>6936422132460</span></div></div>
+        <div><div>Cena netto: Cena brutto:</div><div><b>1 200,00 zł</b><b>1 476,00 zł</b></div></div>
+        <div><div><span>•Producent:</span><span>Hikvision</span></div><div><span>Zasilanie:</span><span>12 VDC, PoE</span></div></div>
+        <ul><li><a href="#product-tab-desc">Opis produktu</a></li><li><a href="#product-tab-3" data-url="/product/files/7">Załączniki</a></li></ul>
+        <div id="product-tab-desc"><h2><strong>Kamera</strong></h2><p></p><p>Opis <b>kamery</b>.</p><ul><li><p>Waga: 515g</p></li></ul><table><tr><td><p>x</p></td><td>y</td></tr></table></div>
+        <div id="product-tab-spec"><table><tr><th colspan="2">DS-1</th></tr><tr><td colspan="2">Kamera</td></tr><tr><td><p>Obiektyw</p></td><td>2.8 mm</td></tr>
+        <tr><td>Zasilanie</td><td><ul><li>12 VDC</li><li>PoE</li></ul></td></tr></table><table><tr><td>a</td><td>b</td><td>c</td></tr></table></div>
+        <div id="product-tab-3"></div>
+        <a href="/inny.html"><img data-src="/media/products/ffff/images/thumbnail/big_x.jpg"></a></main></body></html>"""
+
+    @Test fun readsProductPage() {
+        val i = ShopParser.details(detail, "$SHOP/a.html")
+        assertEquals(listOf("$SHOP$media/thumbnail/big_a.jpg?lm=1", "$SHOP$media/thumbnail/big_b_2.jpg?lm=2"), i.images)
+        assertEquals(listOf("Kod w sklepie" to "33284", "EAN" to "6936422132460", "Producent" to "Hikvision", "Zasilanie" to "12 VDC, PoE"), i.features)
+        assertEquals(listOf(DescLine("Kamera", heading = true), DescLine("Opis kamery."), DescLine("Waga: 515g", bullet = true)), i.description)
+        assertEquals(listOf(SpecRow("Kamera", null), SpecRow("Obiektyw", "2.8 mm"), SpecRow("Zasilanie", "12 VDC\nPoE")), i.spec)
+        assertTrue(i.files.isEmpty())
+        assertEquals(listOf("$SHOP/product/files/7"), ShopParser.filePages(detail, "$SHOP/a.html"))
+    }
+
+    @Test fun readsProductFiles() {
+        val u = "/media/products/c900de/attachments/pl_PL/karta.pdf"
+        val html = """<table><tr><td><a href="$u">karta.pdf (240.2 KB)</a></td><td><a href="$u">Pobierz</a></td></tr></table>"""
+        assertEquals(listOf(ShopFile("karta.pdf (240.2 KB)", SHOP + u)), ShopParser.files(html, "$SHOP/a.html"))
+        assertTrue(ShopParser.details("<p>Przerwa</p>", "$SHOP/a.html").images.isEmpty())
+    }
 }

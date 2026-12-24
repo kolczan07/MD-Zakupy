@@ -7,7 +7,7 @@
         android:allowBackup="false"
         android:icon="@drawable/icon"
         android:label="MD-Zakupy"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
         <activity
             android:name=".MainActivity"
             android:exported="true"

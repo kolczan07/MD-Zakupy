@@ -6,11 +6,18 @@ import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridItemScope
+import androidx.compose.foundation.lazy.grid.LazyGridScope
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -20,9 +27,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
@@ -59,7 +68,7 @@ fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> 
     modifier.fillMaxWidth(),
     shape = MaterialTheme.shapes.medium,
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
 ) { Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content) }
 
 @Composable
@@ -84,8 +93,8 @@ fun Field(
 )
 
 @Composable
-private fun Photo(url: String?) = Box(
-    Modifier.size(76.dp).clip(RoundedCornerShape(12.dp)).background(Color.White),
+private fun Photo(url: String?, modifier: Modifier = Modifier.size(88.dp)) = Box(
+    modifier.clip(RoundedCornerShape(12.dp)).background(Color.White),
     contentAlignment = Alignment.Center,
 ) {
     if (url == null) Icon(Icons.Default.Videocam, null, tint = Color(0xFF9AA3B5))
@@ -93,7 +102,7 @@ private fun Photo(url: String?) = Box(
 }
 
 @Composable
-private fun Stepper(n: Int, onChange: (Int) -> Unit) {
+fun Stepper(n: Int, onChange: (Int) -> Unit) {
     var edit by remember { mutableStateOf(false) }
     Row(
         Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer),
@@ -132,23 +141,27 @@ fun ProductsScreen(state: AppState, onLogin: () -> Unit) {
             modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
         )
         val heading = state.heading
-        LazyColumn(
+        // Nowe wyniki zaczynają się od góry, a powrót ze szczegółów nie przewija listy.
+        key(heading) { LazyVerticalGrid(
+            GridCells.Fixed(if (heading != null && state.gallery) 2 else 1),
             Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(bottom = 16.dp),
         ) {
-            if (state.user == null) item(key = "login") {
+            if (state.user == null) wide("login") {
                 Panel(Modifier.clickable(onClick = onLogin)) {
                     Text("Zaloguj się, żeby widzieć swoje ceny hurtowe", style = MaterialTheme.typography.titleSmall)
                     Text("Bez logowania sklep pokazuje ceny publiczne.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
             if (heading == null) {
-                item(key = "cat") { Text("Kategorie", style = MaterialTheme.typography.titleMedium) }
+                wide("cat") { Text("Kategorie", style = MaterialTheme.typography.titleMedium) }
                 items(MAIN_CATEGORIES, key = { it.url }) { c ->
                     Card(
                         Modifier.fillMaxWidth().clickable { state.openCategory(c) },
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     ) {
                         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(c.name, Modifier.weight(1f))
@@ -157,22 +170,28 @@ fun ProductsScreen(state: AppState, onLogin: () -> Unit) {
                     }
                 }
             } else {
-                item(key = "head") {
+                wide("head") {
                     Column {
-                        Text(heading, style = MaterialTheme.typography.titleMedium)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(heading, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                            IconButton({ state.changeGallery(!state.gallery) }) {
+                                if (state.gallery) Icon(Icons.AutoMirrored.Filled.ViewList, "Pokaż jako listę")
+                                else Icon(Icons.Default.GridView, "Pokaż jako galerię")
+                            }
+                        }
                         if (state.user != null && state.publicPrices && state.products.isNotEmpty()) Text(
                             "Uwaga: sklep pokazuje ceny publiczne, nie hurtowe.",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
                         )
                     }
                 }
-                if (state.subcategories.isNotEmpty()) item(key = "sub") {
+                if (state.subcategories.isNotEmpty()) wide("sub") {
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         state.subcategories.forEach { c -> AssistChip({ state.openCategory(c) }, { Text(c.name) }) }
                     }
                 }
-                items(state.products, key = { it.path }) { ProductRow(state, it) }
-                item(key = "end") {
+                items(state.products, key = { it.path }) { if (state.gallery) ProductTile(state, it) else ProductRow(state, it) }
+                wide("end") {
                     val error = state.error
                     when {
                         state.loading -> Box(Modifier.fillMaxWidth().padding(20.dp), Alignment.Center) { CircularProgressIndicator() }
@@ -186,18 +205,53 @@ fun ProductsScreen(state: AppState, onLogin: () -> Unit) {
                     }
                 }
             }
+        } }
+    }
+}
+
+/** Element na całą szerokość, także w galerii. */
+private fun LazyGridScope.wide(key: String, content: @Composable LazyGridItemScope.() -> Unit) =
+    item(key = key, span = { GridItemSpan(maxLineSpan) }, content = content)
+
+fun shortName(p: Product) = p.name.removePrefix(p.code).trimStart(' ', '-', '–')
+
+@Composable
+private fun ProductTile(state: AppState, p: Product) = Card(
+    Modifier.fillMaxWidth().clickable { state.openDetail(p) },
+    shape = MaterialTheme.shapes.medium,
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+) {
+    // Stała liczba linii, żeby kafelki w rzędzie były równe.
+    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Photo(p.image, Modifier.fillMaxWidth().aspectRatio(1f))
+        Text(p.code, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.tertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            shortName(p), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis,
+        )
+        val net = p.net
+        Text(net?.let(::money) ?: "Brak ceny", style = MaterialTheme.typography.titleMedium, maxLines = 1)
+        Text(
+            if (net == null) "" else "netto, ${money(p.gross ?: percent(net, 123))} brutto", style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        Box(Modifier.fillMaxWidth().height(48.dp), Alignment.Center) {
+            val n = state.qty(p.path)
+            if (n > 0) Stepper(n) { state.setQty(p, it) }
+            else if (net != null) Button({ state.setQty(p, 1) }, Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Do koszyka", maxLines = 1) }
         }
     }
 }
 
 @Composable
-private fun ProductRow(state: AppState, p: Product) = Panel {
+private fun ProductRow(state: AppState, p: Product) = Panel(Modifier.clickable { state.openDetail(p) }) {
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Photo(p.image)
         Column(Modifier.weight(1f)) {
-            Text(p.code, style = MaterialTheme.typography.titleSmall)
+            Text(p.code, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.tertiary)
             Text(
-                p.name.removePrefix(p.code).trimStart(' ', '-', '–'), style = MaterialTheme.typography.bodyMedium,
+                shortName(p), style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis,
             )
         }
@@ -246,7 +300,7 @@ fun CartScreen(state: AppState, onShop: () -> Unit) {
             contentPadding = PaddingValues(vertical = 8.dp),
         ) {
             items(state.cart, key = { it.key }) { i ->
-                Panel {
+                Panel(if (i.own) Modifier else Modifier.clickable { state.openDetail(i) }) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         if (!i.own) Photo(i.image)
                         Column(Modifier.weight(1f)) {

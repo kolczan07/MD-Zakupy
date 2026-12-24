@@ -7,7 +7,6 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -19,6 +18,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.view.WindowCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -76,8 +76,52 @@ class AppState(ctx: Context, private val scope: CoroutineScope) {
 
     private var job: Job? = null
 
+    var gallery by mutableStateOf(store.gallery)
+        private set
+
+    /** Produkt otwarty na stronie ze szczegółami. */
+    var detail by mutableStateOf<Product?>(null)
+        private set
+    var info by mutableStateOf<ProductInfo?>(null)
+        private set
+    var infoError by mutableStateOf<String?>(null)
+        private set
+    private var detailJob: Job? = null
+
     init {
         syncSoon(0)
+    }
+
+    fun changeGallery(on: Boolean) {
+        gallery = on
+        store.gallery = on
+    }
+
+    fun openDetail(p: Product) {
+        detail = p
+        loadDetail()
+    }
+
+    fun openDetail(i: Item) {
+        if (!i.own) openDetail(Product(i.key, i.name, i.code, i.image, i.net, percent(i.net, 123), true, i.id))
+    }
+
+    fun loadDetail() {
+        val p = detail ?: return
+        detailJob?.cancel()
+        info = null
+        infoError = null
+        detailJob = scope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching { shop.details(p.path) } }
+            r.onSuccess { info = it }.onFailure { infoError = describe(it) }
+        }
+    }
+
+    fun closeDetail() {
+        detailJob?.cancel()
+        detail = null
+        info = null
+        infoError = null
     }
 
     fun search() {
@@ -329,8 +373,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Jasne paski systemowe z ciemnymi ikonami, żeby pasowały do białego motywu.
+        window.statusBarColor = android.graphics.Color.WHITE
+        window.navigationBarColor = android.graphics.Color.WHITE
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
         val state = AppState(this, scope)
-        setContent { ZakupyTheme(isSystemInDarkTheme()) { App(state) } }
+        setContent { ZakupyTheme { App(state) } }
     }
 
     override fun onDestroy() {
@@ -355,15 +406,21 @@ fun App(state: AppState) {
             state.message = null
         }
     }
-    BackHandler(enabled = tab != 0 || state.heading != null) { if (tab != 0) tab = 0 else state.home() }
+    fun go(to: Int) {
+        state.closeDetail()
+        tab = to
+    }
+    BackHandler(enabled = tab != 0 || state.heading != null || state.detail != null) {
+        if (state.detail != null) state.closeDetail() else if (tab != 0) tab = 0 else state.home()
+    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snack) },
         bottomBar = {
-            NavigationBar {
-                NavigationBarItem(tab == 0, { tab = 0 }, { Icon(Icons.Default.Search, null) }, label = { Text("Produkty") })
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                NavigationBarItem(tab == 0, { go(0) }, { Icon(Icons.Default.Search, null) }, label = { Text("Produkty") })
                 NavigationBarItem(
-                    tab == 1, { tab = 1 },
+                    tab == 1, { go(1) },
                     {
                         BadgedBox(badge = { if (state.cart.isNotEmpty()) Badge { Text("${state.cart.size}") } }) {
                             Icon(Icons.Default.ShoppingCart, null)
@@ -371,7 +428,7 @@ fun App(state: AppState) {
                     },
                     label = { Text("Koszyk") },
                 )
-                NavigationBarItem(tab == 2, { tab = 2 }, { Icon(Icons.Default.Settings, null) }, label = { Text("Ustawienia") })
+                NavigationBarItem(tab == 2, { go(2) }, { Icon(Icons.Default.Settings, null) }, label = { Text("Ustawienia") })
             }
         },
     ) { pad ->
@@ -381,6 +438,8 @@ fun App(state: AppState) {
                 1 -> CartScreen(state) { tab = 0 }
                 else -> SettingsScreen(state)
             }
+            // Nakładka, a nie osobny ekran: lista pod spodem zostaje w tym samym miejscu.
+            state.detail?.let { p -> key(p.path) { DetailScreen(state, p) } }
         }
     }
     update?.let { UpdateDialog(it) { update = null } }

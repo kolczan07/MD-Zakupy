@@ -38,6 +38,23 @@ data class Wanted(val key: String, val code: String, val id: Long?, val qty: Int
 
 class SendResult(val problems: List<String>)
 
+/** Fragment opisu produktu. */
+data class DescLine(val text: String, val heading: Boolean = false, val bullet: Boolean = false)
+
+/** Wiersz specyfikacji; [value] == null oznacza nagłówek grupy. */
+data class SpecRow(val name: String, val value: String?)
+
+data class ShopFile(val name: String, val url: String)
+
+/** Dane ze strony produktu. */
+data class ProductInfo(
+    val images: List<String>,
+    val features: List<Pair<String, String>>,
+    val description: List<DescLine>,
+    val spec: List<SpecRow>,
+    val files: List<ShopFile>,
+)
+
 data class Category(val name: String, val url: String)
 
 data class ListPage(
@@ -91,6 +108,104 @@ object ShopParser {
         if (lines.isEmpty() && !doc.text().contains("koszyk jest pusty", ignoreCase = true)) throw IOException("Nie umiem odczytać koszyka w sklepie")
         return lines
     }
+
+    private val MEDIA = Regex("""/media/products/([0-9a-f]+)/images/[^"'\s?<>(),&]+\.(?:jpe?g|png|webp)(?:\?lm=\d+)?""", RegexOption.IGNORE_CASE)
+    private val THUMB = Regex("""/thumbnail/([a-z0-9]+)_(.+)$""", RegexOption.IGNORE_CASE)
+    private val LABEL = Regex("""^[•·\s]*([^:]{2,60}):$""")
+    private val FILES_URL = Regex("""["'](/[^"'\s]*(?:attachment|zalacznik)[^"'\s]*)["']""", RegexOption.IGNORE_CASE)
+
+    /** Strona pojedynczego produktu. Czego nie ma na stronie, to zostaje puste. */
+    fun details(html: String, url: String): ProductInfo {
+        val doc = Jsoup.parse(html, url)
+        val desc = doc.getElementById("product-tab-desc")
+        val spec = doc.getElementById("product-tab-spec")
+        return ProductInfo(
+            photos(doc), features(doc), desc?.let(::description).orEmpty(),
+            spec?.let(::specRows).orEmpty().ifEmpty { desc?.let(::specRows).orEmpty() },
+            files(doc),
+        )
+    }
+
+    /** Wszystkie zdjęcia tego produktu (wspólny katalog z głównym zdjęciem), każde raz, w największym rozmiarze. */
+    private fun photos(doc: Document): List<String> {
+        val main = doc.selectFirst("meta[property=og:image]")?.attr("content")?.takeIf { it.isNotBlank() } ?: return emptyList()
+        val dir = MEDIA.find(main)?.groupValues?.get(1) ?: return listOf(main)
+        val best = LinkedHashMap<String, String>()
+        (sequenceOf(main) + MEDIA.findAll(doc.outerHtml().replace("\\/", "/")).filter { it.groupValues[1] == dir }.map { it.value }).forEach { u ->
+            val path = u.substringBefore('?')
+            val thumb = THUMB.find(path)
+            val key = thumb?.groupValues?.get(2) ?: path.substringAfterLast('/')
+            if (key !in best || thumb?.groupValues?.get(1).equals("big", true)) best[key] = URL(URL(doc.baseUri()), u).toString()
+        }
+        return best.values.toList()
+    }
+
+    private fun features(doc: Document): List<Pair<String, String>> =
+        (doc.selectFirst("main, [role=main]") ?: doc.body()).allElements.asSequence()
+            .filter { it.childrenSize() == 2 && it.parents().none { p -> p.id().startsWith("product-tab-") } }
+            .mapNotNull { e ->
+                val name = LABEL.find(e.child(0).text().trim())?.groupValues?.get(1)?.trim() ?: return@mapNotNull null
+                val value = e.child(1).text().trim()
+                when {
+                    value.isEmpty() || name.startsWith("Cena", true) || name.startsWith("Ilość", true) -> null
+                    name.equals("Kod", true) -> "Kod w sklepie" to value
+                    // na stronie produktu sklep podaje tu kod kreskowy, a nie symbol producenta
+                    name.equals("Kod producenta", true) -> (if (value.matches(Regex("\\d{13}"))) "EAN" else name) to value
+                    else -> name to value
+                }
+            }.distinctBy { it.first }.toList()
+
+    private fun description(pane: Element): List<DescLine> {
+        val lines = pane.select("h1, h2, h3, h4, h5, h6, p, li")
+            .filter { e -> e.parents().none { it.tagName() == "table" || it.tagName() == "li" } }
+            .map { DescLine(it.text().trim(), it.tagName().startsWith("h"), it.tagName() == "li") }
+            .filter { it.text.isNotEmpty() }
+        if (lines.isNotEmpty()) return lines
+        val rest = pane.clone().apply { select("table, script, style").remove() }
+        return rest.wholeText().lines().map { it.trim() }.filter { it.isNotEmpty() }.map { DescLine(it) }
+    }
+
+    /** Tabele "parametr | wartość". Porównania z większą liczbą kolumn pomijamy, bo nie mieszczą się na telefonie. */
+    private fun specRows(pane: Element): List<SpecRow> {
+        val rows = pane.select("tr").mapNotNull { tr ->
+            val cells = tr.children().filter { it.tagName() == "td" || it.tagName() == "th" }.map(::cellText)
+            when {
+                cells.size == 1 && cells[0].isNotEmpty() -> SpecRow(cells[0], null)
+                cells.size == 2 && cells[0].isNotEmpty() -> SpecRow(cells[0], cells[1])
+                else -> null
+            }
+        }
+        // nagłówek bez żadnego wiersza pod sobą nic nie wnosi
+        return rows.filterIndexed { i, r -> r.value != null || rows.getOrNull(i + 1)?.value != null }
+    }
+
+    private fun cellText(cell: Element): String {
+        val items = cell.select("li").map { it.text().trim() }.filter { it.isNotEmpty() }
+        return if (items.isEmpty()) cell.text().trim() else items.joinToString("\n")
+    }
+
+    fun files(html: String, url: String) = files(Jsoup.parse(html, url))
+
+    private fun files(doc: Document): List<ShopFile> =
+        doc.select("a[href*=/attachments/]").groupBy { it.absUrl("href") }.filterKeys { sameHost(it, doc.baseUri()) }.map { (u, links) ->
+            val name = links.map { it.text().trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("Pobierz", true) }
+            ShopFile(name ?: u.substringAfterLast('/').substringBefore('?'), u)
+        }
+
+    /** Zakładka "Załączniki" bywa doczytywana osobno; zwraca adresy, pod którymi może leżeć jej treść. */
+    fun filePages(html: String, url: String): List<String> {
+        val doc = Jsoup.parse(html, url)
+        val tabs = doc.select("a[href^=#product-tab]").filter { it.text().contains("łącznik", true) }
+        val near = tabs.flatMap { a -> listOfNotNull(a, a.parent()) + doc.getElementById(a.attr("href").drop(1))?.allElements.orEmpty() }
+        val fromTags = near.flatMap { e -> e.attributes().filter { it.key.startsWith("data-") }.map { it.value.trim() } }
+            .filter { it.startsWith("/") || it.startsWith("http") }
+        val fromScripts = doc.select("script").flatMap { s -> FILES_URL.findAll(s.data().replace("\\/", "/")).map { it.groupValues[1] }.toList() }
+        return (fromTags + fromScripts).mapNotNull { runCatching { URL(URL(url), it).toString() }.getOrNull() }
+            .filter { sameHost(it, url) && !IMG.containsMatchIn(it) && !it.contains("/basket") && !it.contains("/user") }
+            .distinct().take(3)
+    }
+
+    private fun sameHost(a: String, b: String) = runCatching { URL(a).host == URL(b).host }.getOrDefault(false)
 
     fun parse(html: String, url: String): ListPage {
         val doc = Jsoup.parse(html, url)
@@ -230,12 +345,28 @@ class Shop(private val base: String = SHOP, private val credentials: () -> Pair<
         return get(url).let { ShopParser.parse(it.html, it.url) }
     }
 
+    /** Zdjęcia, opis, specyfikacja i pliki ze strony produktu. */
+    @Synchronized
+    fun details(path: String): ProductInfo {
+        // Sesję odświeżamy tak samo jak przed koszykiem, bo samo wejście na stronę przesuwa [lastUse].
+        credentials()?.let { (user, pass) -> if (stale()) runCatching { login(user, pass) } }
+        val page = get(base + path)
+        val info = ShopParser.details(page.html, page.url)
+        if (info.files.isNotEmpty()) return info
+        val files = ShopParser.filePages(page.html, page.url).asSequence()
+            .map { u -> runCatching { request(u, null, ajax = true).let { ShopParser.files(it.html, it.url) } }.getOrDefault(emptyList()) }
+            .firstOrNull { it.isNotEmpty() }
+        return info.copy(files = files.orEmpty())
+    }
+
+    private fun stale() = !loggedIn || System.currentTimeMillis() - lastUse > SESSION_MS
+
     /** Koszyk na koncie w sklepie. */
     @Synchronized
     fun accountBasket(): List<ShopLine> {
         // Po przerwie sesja mogła wygasnąć, a wtedy trafilibyśmy do koszyka anonimowego. Lepiej zalogować się od nowa.
         val (user, pass) = credentials() ?: throw IOException("Najpierw zaloguj się do sklepu w Ustawieniach")
-        if (!loggedIn || System.currentTimeMillis() - lastUse > SESSION_MS) login(user, pass)
+        if (stale()) login(user, pass)
         return readBasket()
     }
 
@@ -304,7 +435,7 @@ class Shop(private val base: String = SHOP, private val credentials: () -> Pair<
 
     fun get(url: String) = request(url, null)
 
-    private fun request(start: String, post: String?): Response {
+    private fun request(start: String, post: String?, ajax: Boolean = false): Response {
         var url = URL(start)
         var body = post
         repeat(8) {
@@ -317,6 +448,7 @@ class Shop(private val base: String = SHOP, private val credentials: () -> Pair<
             c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) MD-Zakupy")
             c.setRequestProperty("Accept-Language", "pl")
             c.setRequestProperty("Accept-Encoding", "gzip")
+            if (ajax) c.setRequestProperty("X-Requested-With", "XMLHttpRequest")
             cookies.get(url.toURI(), emptyMap()).forEach { (k, v) -> if (v.isNotEmpty()) c.setRequestProperty(k, v.joinToString("; ")) }
             try {
                 body?.let {
