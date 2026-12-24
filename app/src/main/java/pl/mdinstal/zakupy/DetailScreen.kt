@@ -59,6 +59,12 @@ fun DetailScreen(state: AppState, p: Product) = Surface(Modifier.fillMaxSize(), 
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
             item(key = "photos") { Photos(info?.images.orEmpty().ifEmpty { listOfNotNull(p.image) }) }
             item(key = "name") { Text(p.name, Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge) }
+            val stock = info?.stock ?: p.stock
+            val notes = listOfNotNull(
+                stock?.let { "Dostępność: $it" }, info?.notice,
+                "Ma opcje do wyboru. Do koszyka w sklepie dodaj go na stronie (ikona u góry).".takeIf { p.options },
+            )
+            items(notes) { Text(it, Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp), style = MaterialTheme.typography.titleSmall) }
             when {
                 error != null -> item(key = "error") {
                     Column(Modifier.padding(horizontal = 16.dp)) {

@@ -249,11 +249,12 @@ private fun ProductRow(state: AppState, p: Product) = Panel(Modifier.clickable {
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Photo(p.image)
         Column(Modifier.weight(1f)) {
-            Text(p.code, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.tertiary)
+            Text(p.code, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.tertiary, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(
                 shortName(p), style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis,
             )
+            p.stock?.let { Text("Dostępność: $it", style = MaterialTheme.typography.bodySmall) }
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {

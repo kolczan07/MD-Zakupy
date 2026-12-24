@@ -42,7 +42,7 @@ class Store(private val ctx: Context) {
         (0 until a.length()).map { i ->
             val o = a.getJSONObject(i)
             Item(
-                o.getString("key"), o.getString("name"), o.getString("code"), o.optString("image").ifEmpty { null },
+                o.getString("key"), o.getString("name"), if (o.optBoolean("own")) "" else cleanCode(o.getString("code"), o.getString("name")), o.optString("image").ifEmpty { null },
                 o.getLong("net"), o.getInt("qty"), o.optBoolean("own"),
                 o.optLong("id").takeIf { it > 0 },
             )

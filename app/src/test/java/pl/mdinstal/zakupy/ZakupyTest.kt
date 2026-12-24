@@ -50,7 +50,7 @@ class ZakupyTest {
     @Test fun readsShopBasket() {
         val row = """<table><tr><td><a href="/a.html"><img src="/a.jpg"></a><a href="/basket/remove/product_id/15904/return/basket">usuń</a></td>
             <td>kod: 30956</td><td><a href="/a.html">DS-1 - Kamera</a></td><td>ilość <input type="hidden" value="9"><input type="text" value="3"></td></tr></table>"""
-        assertEquals(listOf(ShopLine(15904, "DS-1 - Kamera", 3)), ShopParser.basket(row, "$SHOP/basket/index"))
+        assertEquals(listOf(ShopLine("15904", "/a.html", "DS-1 - Kamera", 3)), ShopParser.basket(row, "$SHOP/basket/index"))
         assertTrue(ShopParser.basket("<p>Twój koszyk jest pusty</p>", "$SHOP/basket/index").isEmpty())
         assertThrows(java.io.IOException::class.java) { ShopParser.basket("<p>Przerwa techniczna</p>", "$SHOP/basket/index") }
     }
@@ -84,5 +84,71 @@ class ZakupyTest {
         val html = """<table><tr><td><a href="$u">karta.pdf (240.2 KB)</a></td><td><a href="$u">Pobierz</a></td></tr></table>"""
         assertEquals(listOf(ShopFile("karta.pdf (240.2 KB)", SHOP + u)), ShopParser.files(html, "$SHOP/a.html"))
         assertTrue(ShopParser.details("<p>Przerwa</p>", "$SHOP/a.html").images.isEmpty())
+    }
+
+    @Test fun missingCodeAndOptions() {
+        // Pusta etykieta kodu i opis w kolejnym elemencie, jak przy czujkach Bosch
+        val c = """<div><a href="/isc.html"><img data-src="/media/isc.jpg"></a><div><div><p><a href="/isc.html">ISC-BPR2-WP12 - Pasywna czujka - Bosch</a></p>
+            <p>Kod producenta: </p><div>- Pasywny czujnik (PIR)<br>- Zasięg: 12m x 12m</div></div>
+            <div><a href="/isc.html">Wybierz opcje</a><div><div>87,33<em>zł</em></div><div>71,00<em>zł</em> netto</div></div></div></div></div>"""
+        val p = ShopParser.parse(page(c + card("a", "X", buy(1, "100,00", "81,30"))), "$SHOP/x").products
+        assertEquals(listOf("ISC-BPR2-WP12", "X"), p.map { it.code })
+        assertEquals(7100L, p[0].net); assertTrue(p[0].options); assertNull(p[0].id); assertFalse(p[1].options)
+        assertNull(p[0].stock)
+        assertEquals("ISC-1", cleanCode("- Pasywny czujnik", "ISC-1 - Czujka"))
+    }
+
+    @Test fun basketLineWithOptions() {
+        val row = """<table><tr><td><a href="/isc.html"></a><a href="/basket/remove/product_id/902cb2c3/return/basket">usuń</a></td>
+            <td><a href="/isc.html">ISC</a></td><td><input type="text" value="10"></td></tr></table>"""
+        assertEquals(listOf(ShopLine("902cb2c3", "/isc.html", "ISC", 10)), ShopParser.basket(row, "$SHOP/basket/index"))
+    }
+
+    @Test fun stockNoticeAndPdf() {
+        val html = """<main><div><span>Dostępność:</span> <span>12 szt.</span></div><p>PRODUKT WYCOFANY Z OFERTY</p><a href="/uploads/K/karta.pdf">Karta katalogowa</a></main><a href="/regulamin.pdf">Regulamin</a>"""
+        val i = ShopParser.details(html, "$SHOP/a.html")
+        assertEquals("12 szt.", i.stock); assertEquals("Produkt wycofany z oferty", i.notice)
+        assertEquals(listOf(ShopFile("Karta katalogowa", "$SHOP/uploads/K/karta.pdf")), i.files)
+    }
+
+    /** Cała synchronizacja na udawanym sklepie. */
+    @Test fun syncWithFakeShop() {
+        val basket = linkedMapOf("902cb2c3" to 3, "7" to 1)
+        val calls = mutableListOf<String>()
+        val srv = java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+        fun answer(method: String, u: String): String {
+            Regex("/basket/remove/product_id/(\\w+)/").find(u)?.let { basket.remove(it.groupValues[1]); calls += u }
+            Regex("/basket/add/(\\d+)/(\\d+)").find(u)?.let { basket.merge(it.groupValues[1], it.groupValues[2].toInt(), Int::plus); calls += u }
+            return when {
+                u == "/user/loginUser" && method == "GET" -> "<form method=post action=/user/loginUser><input type=text name=l><input type=password name=p></form>"
+                u == "/product/search" -> page("""<div><a href="/opt.html">OPT - Czujka</a><p>Kod producenta:</p><a href="/opt.html">Wybierz opcje</a><b>10,00 zł netto</b></div>""")
+                u.startsWith("/basket") && basket.isEmpty() -> "Twój koszyk jest pusty"
+                else -> "<table>" + basket.entries.joinToString("") { (k, q) ->
+                    val path = if (k == "7") "/a.html" else "/isc.html"
+                    "<tr><td><a href=/basket/remove/product_id/$k/return/basket>usuń</a><a href=$path>N</a><input type=text value=$q></td></tr>"
+                } + "</table>"
+            }
+        }
+        kotlin.concurrent.thread(isDaemon = true) {
+            while (true) {
+                val s = runCatching { srv.accept() }.getOrNull() ?: break
+                s.use {
+                    val r = it.getInputStream().bufferedReader()
+                    val (method, path) = r.readLine().split(" ")
+                    val length = generateSequence { r.readLine() }.takeWhile { l -> l.isNotEmpty() }.toList()
+                        .firstOrNull { l -> l.startsWith("Content-Length", true) }?.substringAfter(':')?.trim()?.toInt() ?: 0
+                    repeat(length) { r.read() }
+                    val body = answer(method, path.substringBefore('?')).toByteArray()
+                    it.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray() + body)
+                }
+            }
+        }
+        try {
+            val shop = Shop("http://127.0.0.1:${srv.localPort}") { "u" to "p" }
+            assertTrue(shop.sync(listOf(Wanted("/isc.html", "ISC", null, 3))).problems.isEmpty()); assertTrue(calls.isEmpty())
+            val r = shop.sync(listOf(Wanted("/a.html", "A", 7, 4), Wanted("/opt.html", "OPT", null, 10), Wanted("/isc.html", "ISC", null, 0)))
+            assertEquals(listOf("OPT: ma opcje do wyboru, ustaw 10 szt. na stronie sklepu"), r.problems)
+            assertEquals(mapOf("7" to 4), basket)
+        } finally { srv.close() }
     }
 }

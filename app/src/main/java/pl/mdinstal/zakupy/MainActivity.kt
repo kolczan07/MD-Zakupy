@@ -280,7 +280,7 @@ class AppState(ctx: Context, private val scope: CoroutineScope) {
 
     private fun wanted(i: Item) = Wanted(i.key, i.code, i.id, i.qty)
 
-    private fun current(w: Wanted) = w.copy(qty = qty(w.key))
+    private fun current(w: Wanted) = cart.firstOrNull { it.key == w.key }.let { w.copy(qty = it?.qty ?: 0, code = it?.code ?: cleanCode(w.code, "Produkt")) }
 
     private fun mark(items: List<Item>) {
         if (!autoSync) return

@@ -28,10 +28,14 @@ data class Product(
     val canBuy: Boolean,
     /** Numer produktu w sklepie, potrzebny do koszyka. */
     val id: Long? = null,
+    /** Produkt z opcjami (np. uchwyt) trzeba dodać do koszyka na stronie sklepu. */
+    val options: Boolean = false,
+    /** Dostępność, o ile sklep ją pokazuje. */
+    val stock: String? = null,
 )
 
-/** Pozycja koszyka na koncie w sklepie. */
-data class ShopLine(val id: Long, val name: String, val qty: Int)
+/** Pozycja koszyka na koncie w sklepie. [key] to numer produktu, a dla produktu z opcjami skrót nadany przez sklep. */
+data class ShopLine(val key: String, val path: String?, val name: String, val qty: Int)
 
 /** Docelowa ilość produktu w koszyku sklepu. */
 data class Wanted(val key: String, val code: String, val id: Long?, val qty: Int)
@@ -53,6 +57,9 @@ data class ProductInfo(
     val description: List<DescLine>,
     val spec: List<SpecRow>,
     val files: List<ShopFile>,
+    val stock: String? = null,
+    /** Np. "Produkt wycofany z oferty". */
+    val notice: String? = null,
 )
 
 data class Category(val name: String, val url: String)
@@ -88,23 +95,26 @@ val MAIN_CATEGORIES = listOf(
 /** Czyta listy produktów po strukturze (linki, napisy, "zł"), a nie po klasach CSS, żeby przetrwać zmiany wyglądu sklepu. */
 object ShopParser {
     private val PRICE = Regex("""(\d{1,3}(?:[ \u00a0\u202f]?\d{3})*,\d{2})\s*zł(?:\s*(netto|brutto))?""", RegexOption.IGNORE_CASE)
-    private val CODE = Regex("""Kod producenta:\s*(.+)""", RegexOption.IGNORE_CASE)
+    private val CODE = Regex("""Kod producenta:\s*(.*)""", RegexOption.IGNORE_CASE)
+    private val STOCK = Regex("""^(?:Dostępność|Stan magazynowy|Na stanie|W magazynie|Magazyn)\s*:\s*(\S.{0,40})$""", RegexOption.IGNORE_CASE)
+    private val NOTICE = Regex("""^(?:produkt wycofany z oferty|zapytaj o cenę|produkt niedostępny)[.!]?$""", RegexOption.IGNORE_CASE)
     private val IMG = Regex("""\.(jpe?g|png|webp)(\?|$)""", RegexOption.IGNORE_CASE)
 
     private val ADD_ID = Regex("""/basket/add/(\d+)""")
-    private val REMOVE_ID = Regex("""/basket/remove/product_id/(\d+)""")
+    private val REMOVE_ID = Regex("""/basket/remove/product_id/([0-9A-Za-z_-]+)""")
 
     /** Koszyk ze strony /basket/index. Gdy strona wygląda inaczej niż zwykle, zgłasza błąd zamiast udawać pusty koszyk. */
     fun basket(html: String, url: String): List<ShopLine> {
         val doc = Jsoup.parse(html, url)
         val lines = doc.select("a[href*=/basket/remove/product_id/]").mapNotNull { a ->
-            val id = REMOVE_ID.find(a.attr("href"))?.groupValues?.get(1)?.toLongOrNull() ?: return@mapNotNull null
+            val key = REMOVE_ID.find(a.attr("href"))?.groupValues?.get(1) ?: return@mapNotNull null
             val row = a.closest("tr") ?: throw IOException("Nie umiem odczytać koszyka w sklepie")
             val qty = row.select("input:not([type=hidden])").firstNotNullOfOrNull { it.attr("value").trim().toIntOrNull() }
                 ?: throw IOException("Nie umiem odczytać ilości w koszyku sklepu")
-            val name = row.select("a[href]").filter { productPath(it) != null }.map { it.text().trim() }.firstOrNull { it.isNotEmpty() }
-            ShopLine(id, name ?: "Produkt $id", qty)
-        }.distinctBy { it.id }
+            val links = row.select("a[href]").filter { productPath(it) != null }
+            val name = links.map { it.text().trim() }.firstOrNull { it.isNotEmpty() }
+            ShopLine(key, links.firstOrNull()?.let(::productPath), name ?: "Produkt $key", qty)
+        }.distinctBy { it.key }
         if (lines.isEmpty() && !doc.text().contains("koszyk jest pusty", ignoreCase = true)) throw IOException("Nie umiem odczytać koszyka w sklepie")
         return lines
     }
@@ -123,8 +133,13 @@ object ShopParser {
             photos(doc), features(doc), desc?.let(::description).orEmpty(),
             spec?.let(::specRows).orEmpty().ifEmpty { desc?.let(::specRows).orEmpty() },
             files(doc),
+            stock(doc.selectFirst("main, [role=main]") ?: doc.body()),
+            doc.allElements.firstOrNull { NOTICE.matches(it.text().trim()) }?.text()?.trim()?.lowercase()?.replaceFirstChar { it.uppercase() },
         )
     }
+
+    private fun stock(root: Element): String? =
+        root.allElements.lastOrNull { STOCK.matches(it.text().trim()) }?.let { STOCK.find(it.text().trim())?.groupValues?.get(1)?.trim() }
 
     /** Wszystkie zdjęcia tego produktu (wspólny katalog z głównym zdjęciem), każde raz, w największym rozmiarze. */
     private fun photos(doc: Document): List<String> {
@@ -187,7 +202,7 @@ object ShopParser {
     fun files(html: String, url: String) = files(Jsoup.parse(html, url))
 
     private fun files(doc: Document): List<ShopFile> =
-        doc.select("a[href*=/attachments/]").groupBy { it.absUrl("href") }.filterKeys { sameHost(it, doc.baseUri()) }.map { (u, links) ->
+        (doc.selectFirst("main, [role=main]") ?: doc.body()).select("a[href*=/attachments/], a[href~=(?i)\\.pdf]").groupBy { it.absUrl("href") }.filterKeys { sameHost(it, doc.baseUri()) }.map { (u, links) ->
             val name = links.map { it.text().trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("Pobierz", true) }
             ShopFile(name ?: u.substringAfterLast('/').substringBefore('?'), u)
         }
@@ -215,15 +230,18 @@ object ShopParser {
         val found = groups.mapNotNull { (path, links) ->
             val title = links.filter { it.text().isNotBlank() }.maxByOrNull { it.text().length } ?: return@mapNotNull null
             val card = card(title, path)
+            // Sklep zostawia czasem samą etykietę bez kodu, stąd najgłębszy element, a nie pierwszy z jakimś tekstem dalej.
             val label = card.allElements.lastOrNull { CODE.containsMatchIn(it.text()) }?.text()
             val code = label?.let { CODE.find(it)?.groupValues?.get(1)?.trim() }
+            val options = card.select("a").any { it.text().trim().equals("Wybierz opcje", true) }
             val name = title.text().trim()
             val basket = card.selectFirst("a[href*=/basket/add/]")
             val (net, gross) = prices(basket?.let(::priceZone) ?: card)
             Product(
-                path, name, code ?: name.substringBefore(" - ").trim(),
-                links.firstNotNullOfOrNull(::image) ?: image(card), net, gross, basket != null && net != null,
+                path, name, cleanCode(code.orEmpty(), name),
+                links.firstNotNullOfOrNull(::image) ?: image(card), net, gross, (basket != null || options) && net != null,
                 basket?.let { ADD_ID.find(it.attr("href"))?.groupValues?.get(1)?.toLongOrNull() },
+                options, stock(card),
             ) to (code != null)
         }
         // Gdy lista ma kody producenta, reszta linków to bloki "polecane" albo stopka.
@@ -352,11 +370,11 @@ class Shop(private val base: String = SHOP, private val credentials: () -> Pair<
         credentials()?.let { (user, pass) -> if (stale()) runCatching { login(user, pass) } }
         val page = get(base + path)
         val info = ShopParser.details(page.html, page.url)
-        if (info.files.isNotEmpty()) return info
+        if (info.files.any { "/attachments/" in it.url }) return info
         val files = ShopParser.filePages(page.html, page.url).asSequence()
             .map { u -> runCatching { request(u, null, ajax = true).let { ShopParser.files(it.html, it.url) } }.getOrDefault(emptyList()) }
             .firstOrNull { it.isNotEmpty() }
-        return info.copy(files = files.orEmpty())
+        return info.copy(files = (info.files + files.orEmpty()).distinctBy { it.url })
     }
 
     private fun stale() = !loggedIn || System.currentTimeMillis() - lastUse > SESSION_MS
@@ -378,22 +396,34 @@ class Shop(private val base: String = SHOP, private val credentials: () -> Pair<
      */
     @Synchronized
     fun sync(wanted: List<Wanted>): SendResult {
-        val before = accountBasket().associate { it.id to it.qty }
+        val before = accountBasket()
         val problems = mutableListOf<String>()
-        val known = mutableListOf<Pair<Wanted, Long>>()
+        val known = mutableListOf<Pair<Wanted, String>>()
         for (w in wanted) {
-            val id = w.id ?: search(w.code).products.firstOrNull { it.path == w.key }?.id
+            val same = before.filter { it.path == w.key }
+            if (w.id == null && same.sumOf { it.qty } == w.qty) continue
+            val found = if (w.id == null && w.qty > 0) search(w.code).products.firstOrNull { it.path == w.key } else null
+            val id = (w.id ?: found?.id)?.toString()
             if (id == null) {
-                if (w.qty > 0) problems += "${w.code}: niedostępny w sklepie"
+                // Produkt z opcjami: sami ich nie wybieramy, bo zmieniają cenę. Usunąć umiemy, gdy pozycja jest jedna.
+                val line = same.singleOrNull()
+                if (w.qty == 0 && line != null) {
+                    get("$base/basket/remove/product_id/${line.key}/return/basket")
+                    known += w to line.key
+                } else problems += w.code + when {
+                    w.qty == 0 -> ": usuń go w koszyku na stronie sklepu"
+                    found?.options == true || same.isNotEmpty() -> ": ma opcje do wyboru, ustaw ${w.qty} szt. na stronie sklepu"
+                    else -> ": niedostępny w sklepie"
+                }
                 continue
             }
             known += w to id
-            val now = before[id] ?: 0
+            val now = before.firstOrNull { it.key == id }?.qty ?: 0
             if (now > w.qty) get("$base/basket/remove/product_id/$id/return/basket")
             val add = if (now > w.qty) w.qty else w.qty - now
             if (add > 0) get("$base/basket/add/$id/$add")
         }
-        val after = readBasket().associate { it.id to it.qty }
+        val after = readBasket().associate { it.key to it.qty }
         known.forEach { (w, id) ->
             val q = after[id] ?: 0
             if (q != w.qty) problems += "${w.code}: w telefonie ${w.qty}, w sklepie $q"
@@ -475,6 +505,10 @@ class Shop(private val base: String = SHOP, private val credentials: () -> Pair<
         throw IOException("Za dużo przekierowań")
     }
 }
+
+/** Kod produktu; gdy go brak albo zamiast niego jest opis, bierze początek nazwy ("ISC-BPR2-WP12 - Pasywna czujka"). */
+fun cleanCode(code: String, name: String): String =
+    code.trim().takeIf { it.isNotEmpty() && it.length <= 60 && !it.startsWith("-") } ?: name.substringBefore(" - ").trim()
 
 fun grosze(s: String): Long = s.filter { it.isDigit() }.toLong()
 
